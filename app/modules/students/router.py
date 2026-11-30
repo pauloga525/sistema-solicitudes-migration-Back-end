@@ -33,7 +33,8 @@ PHONE = r"^0\d{8,9}$"
 class ProfileIn(StrictModel):
     firstNames: str = Field(min_length=2, max_length=60)
     lastNames: str = Field(min_length=2, max_length=60)
-    cedula: str = Field(min_length=10, max_length=10)
+    cedula: str = Field(min_length=5, max_length=24)  # número de cédula o de pasaporte
+    docType: Literal["cedula", "pasaporte"] = "cedula"
     course: CourseLiteral
     paralelo: ParaleloLiteral
     specialty: Literal[tuple(SPECIALTIES)] | None = None  # type: ignore[valid-type]
@@ -42,7 +43,8 @@ class ProfileIn(StrictModel):
 class RepresentativeIn(StrictModel):
     firstNames: str = Field(min_length=2, max_length=60)
     lastNames: str = Field(min_length=2, max_length=60)
-    cedula: str = Field(min_length=10, max_length=10)
+    cedula: str = Field(min_length=5, max_length=24)  # número de cédula o de pasaporte
+    docType: Literal["cedula", "pasaporte"] = "cedula"
     email: str = Field(min_length=5, max_length=254)
     phone: str = Field(pattern=PHONE)
     relationship: Literal[st.RELATIONSHIPS] = "Representante legal"  # type: ignore[valid-type]
@@ -116,7 +118,7 @@ async def put_profile(body: ProfileIn, request: Request, user: AuthUser = Depend
     data = body.model_dump()
     data["names"] = st.full_name(data["firstNames"], data["lastNames"], "del estudiante")
     data["firstNames"], data["lastNames"] = (_norm_name(data["firstNames"]), _norm_name(data["lastNames"]))
-    st.assert_cedula(data["cedula"])
+    data["cedula"] = st.assert_identity(data["cedula"], data["docType"], " del estudiante")
     if data["course"] in BACH_COURSES:
         if not data.get("specialty"):
             raise BadRequest("Elige tu especialidad")
@@ -146,12 +148,12 @@ async def add_rep(body: RepresentativeIn, request: Request, user: AuthUser = Dep
     data = body.model_dump()
     data["names"] = st.full_name(data["firstNames"], data["lastNames"], "del representante")
     data["firstNames"], data["lastNames"] = (_norm_name(data["firstNames"]), _norm_name(data["lastNames"]))
-    st.assert_cedula(data["cedula"], "La cédula del representante")
+    data["cedula"] = st.assert_identity(data["cedula"], data["docType"], " del representante")
     data["email"] = _rep_email(data["email"])
     prof = await st.get_profile(user.oid)
     from app.shared.crypto.field_encryption import hash_field
     if prof and prof.get("cedulaHash") == hash_field(data["cedula"]):
-        raise BadRequest("La cédula del representante no puede ser la tuya")
+        raise BadRequest("El documento del representante no puede ser el tuyo")
     rep, _created = await st.upsert_representative(data, user.oid)
     ln = await st.link(user.oid, rep["_id"], data["relationship"], data["isPrimary"], user.user_id)
     await _audit(user, request, "LINK_CREATED", {"linkId": str(ln["_id"])})
@@ -208,6 +210,14 @@ async def build_dto(user: AuthUser, body: MyRequestIn) -> CreateRequestDTO:
            "representativeDni": st.dec(rep.get("cedulaEnc")), "studentName": p["names"], "studentDni": p["cedula"],
            "course": p["course"], "paralelo": p["paralelo"], "payload": body.payload}
     return validate_dto(create_request_schema(body.requestType), raw, CreateRequestDTO)  # type: ignore[return-value]
+
+
+async def _doc_types(user: AuthUser, body: MyRequestIn) -> dict:
+    """Tipo de documento del estudiante y del representante, para el PDF ("CI" o "Pasaporte")."""
+    prof = await st.get_profile(user.oid)
+    ln = await _my_link(user, body.representativeLinkId)
+    rep = await get_database()["representatives"].find_one({"_id": ln["representativeId"]}, {"docType": 1})
+    return {"studentDocType": (prof or {}).get("docType") or "cedula", "representativeDocType": (rep or {}).get("docType") or "cedula"}
 
 
 def _mine_out(r: dict) -> dict:
@@ -293,7 +303,7 @@ async def create_mine(body: MyRequestIn, request: Request, user: AuthUser = Depe
     from app.modules.system.submission_window import assert_open
     await assert_open()  # primero el cierre por fechas: es el motivo que el estudiante debe ver
     dto = await build_dto(user, body)
-    doc = await workflow.create_request(svc, dto, user, client_ip(request))
+    doc = await workflow.create_request(svc, dto, user, client_ip(request), extra_fields=await _doc_types(user, body))
     return JSONResponse(status_code=201, content=to_json(_mine_out(doc)))
 
 
@@ -302,7 +312,7 @@ async def preview_mine(body: MyRequestIn, user: AuthUser = Depends(require_stude
     from app.modules.system.submission_window import assert_open
     await assert_open()
     dto = await build_dto(user, body)
-    return Response(content=await pdf.generate_preview_pdf(dto), media_type="application/pdf",
+    return Response(content=await pdf.generate_preview_pdf(dto, await _doc_types(user, body)), media_type="application/pdf",
                     headers={"Content-Disposition": 'inline; filename="preview.pdf"'})
 
 

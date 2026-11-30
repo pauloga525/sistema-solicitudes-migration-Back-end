@@ -58,7 +58,7 @@ def profile_out(p: dict[str, Any] | None) -> dict[str, Any] | None:
     if not p:
         return None
     out = {f: dec(p.get(f + "Enc")) for f in PROFILE_ENC}
-    out.update({"course": p.get("course"), "paralelo": p.get("paralelo"), "specialty": p.get("specialty"), "padronMatch": bool(p.get("padronMatch")),
+    out.update({"docType": p.get("docType") or "cedula", "course": p.get("course"), "paralelo": p.get("paralelo"), "specialty": p.get("specialty"), "padronMatch": bool(p.get("padronMatch")),
                 "completed": bool(p.get("completed")), "updatedAt": p.get("updatedAt"),
                 "locked": student_data_locked(p),
                 "unlockedAt": p.get("unlockedAt"), "unlockReason": p.get("unlockReason")})
@@ -66,7 +66,8 @@ def profile_out(p: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def rep_out(r: dict[str, Any], link: dict[str, Any] | None = None) -> dict[str, Any]:
-    out = {"id": str(r["_id"]), **{f: dec(r.get(f + "Enc")) for f in REP_ENC}, "isActive": r.get("isActive", True)}
+    out = {"id": str(r["_id"]), **{f: dec(r.get(f + "Enc")) for f in REP_ENC}, "docType": r.get("docType") or "cedula",
+           "isActive": r.get("isActive", True)}
     if link:
         out.update({"linkId": str(link["_id"]), "relationship": link.get("relationship"),
                     "isPrimary": bool(link.get("isPrimary")), "linkedAt": link.get("linkedAt")})
@@ -91,7 +92,7 @@ async def save_profile(user_id: ObjectId, data: dict[str, Any]) -> dict[str, Any
         if await db()["requests"].count_documents({"studentUserId": user_id}, limit=1):
             raise BadRequest("No puedes cambiar la cédula porque ya tienes solicitudes registradas. Pide ayuda a la institución.")
     fields = {f + "Enc": enc(data.get(f)) for f in PROFILE_ENC}
-    fields.update({"cedulaHash": h, "course": data["course"], "paralelo": data["paralelo"], "specialty": data.get("specialty"),
+    fields.update({"cedulaHash": h, "docType": data.get("docType") or "cedula", "course": data["course"], "paralelo": data["paralelo"], "specialty": data.get("specialty"),
                    "padronMatch": await padron_match(h), "updatedAt": utcnow(), "locked": True})
     try:
         await db()["student_profiles"].update_one(
@@ -129,7 +130,7 @@ async def upsert_representative(data: dict[str, Any], owner: ObjectId | None) ->
     existing = await col.find_one({"cedulaHash": h})
     if existing:
         return existing, False
-    doc = {**{f + "Enc": enc(data.get(f)) for f in REP_ENC}, "cedulaHash": h, "isActive": True,
+    doc = {**{f + "Enc": enc(data.get(f)) for f in REP_ENC}, "cedulaHash": h, "docType": data.get("docType") or "cedula", "isActive": True,
            "createdBy": owner, "createdAt": utcnow(), "updatedAt": utcnow()}
     try:
         res = await col.insert_one(doc)
@@ -217,6 +218,17 @@ def assert_cedula(v: str, label: str = "La cédula") -> None:
     from app.shared.validators.cedula import validate_ecuadorian_dni
     if not validate_ecuadorian_dni(v):
         raise AppError(400, f"{label} no es una cédula ecuatoriana válida")
+
+
+def assert_identity(v: str, doc_type: str, who: str = "") -> str:
+    """Cédula (verificada) o pasaporte (5–20 letras y números). Devuelve el número normalizado."""
+    from app.shared.validators.cedula import normalize_identity, validate_identity
+    n = normalize_identity(v, doc_type)
+    if not validate_identity(n, doc_type):
+        if doc_type == "pasaporte":
+            raise AppError(400, f"El pasaporte{who} debe tener entre 5 y 20 letras o números, sin espacios.")
+        raise AppError(400, f"La cédula{who} no es una cédula ecuatoriana válida")
+    return n
 
 
 def full_name(first: str, last: str, label: str) -> str:

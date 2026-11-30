@@ -41,3 +41,33 @@ def is_letters_only(value: str) -> bool:
 
 def validate_person_name(value: str) -> bool:
     return is_letters_only(value) and validate_full_name(value)
+
+
+# ── pasaporte (estudiantes y representantes extranjeros) ─────────────────────
+DOC_TYPES = ("cedula", "pasaporte")
+DOC_LABELS = {"cedula": "Cédula", "pasaporte": "Pasaporte"}
+
+
+def normalize_passport(value: str) -> str:
+    """Mayúsculas, sin espacios ni guiones (así se compara y se guarda)."""
+    return re.sub(r"[\s-]", "", value or "").upper()
+
+
+def validate_passport(value: str) -> bool:
+    """De 5 a 20 letras y números (los formatos cambian por país; no hay dígito verificador común).
+    Exactamente 10 dígitos se trata como cédula: así una cédula mal escrita no pasa como "pasaporte"."""
+    v = normalize_passport(value)
+    return bool(re.fullmatch(r"[A-Z0-9]{5,20}", v)) and not re.fullmatch(r"\d{10}", v)
+
+
+def normalize_identity(value: str, doc_type: str) -> str:
+    return normalize_passport(value) if doc_type == "pasaporte" else (value or "").strip()
+
+
+def validate_identity(value: str, doc_type: str = "cedula") -> bool:
+    return validate_passport(value) if doc_type == "pasaporte" else validate_ecuadorian_dni(value)
+
+
+def validate_any_identity(value: str) -> bool:
+    """Cédula ecuatoriana válida o pasaporte (para datos que ya vienen verificados del perfil)."""
+    return validate_ecuadorian_dni(value) or validate_passport(value)

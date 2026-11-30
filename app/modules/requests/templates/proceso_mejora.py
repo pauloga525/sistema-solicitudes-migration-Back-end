@@ -104,7 +104,8 @@ def build_proceso_mejora_pdf_content(request: dict[str, Any]) -> bytes:
     doc.font("Helvetica-Bold").size(11)
     y = doc.text(str(request.get("representativeName", "")).upper(), ML, y, width=CW, align="center") + 4
     doc.font("Helvetica").size(11)
-    doc.text(f"CI: {request.get('representativeDni', '')}", ML, y, width=CW, align="center")
+    label = "Pasaporte" if request.get("representativeDocType") == "pasaporte" else "CI"
+    doc.text(f"{label}: {request.get('representativeDni', '')}", ML, y, width=CW, align="center")
     return doc.finish()
 
 

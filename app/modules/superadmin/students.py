@@ -32,7 +32,8 @@ router = APIRouter()
 class LinkIn(StrictModel):
     studentUserId: str = Field(min_length=24, max_length=24)
     representativeId: str | None = Field(None, min_length=24, max_length=24)
-    cedula: str | None = Field(None, min_length=10, max_length=10)
+    cedula: str | None = Field(None, min_length=5, max_length=24)  # cédula o pasaporte
+    docType: Literal["cedula", "pasaporte"] = "cedula"
     names: str | None = Field(None, min_length=5, max_length=120)
     phone: str | None = Field(None, pattern=r"^0\d{8,9}$")
     relationship: Literal[st.RELATIONSHIPS]  # type: ignore[valid-type]
@@ -266,9 +267,10 @@ async def create_link(body: LinkIn, request: Request, actor: AuthUser = Depends(
     else:
         if not (body.cedula and body.names and body.phone):
             raise BadRequest("Indica un representante existente o sus datos (nombres, cédula y teléfono)")
-        st.assert_cedula(body.cedula, "La cédula del representante")
+        num = st.assert_identity(body.cedula, body.docType, " del representante")
         st.assert_person_name(body.names, "El nombre del representante")
-        rep, _ = await st.upsert_representative({"names": body.names, "cedula": body.cedula, "phone": body.phone}, None)
+        rep, _ = await st.upsert_representative({"names": body.names, "cedula": num, "phone": body.phone,
+                                                 "docType": body.docType}, None)
     ln = await st.link(sid, rep["_id"], body.relationship, body.isPrimary, actor.user_id)
     await audit(actor, request, "LINK_CREATED", metadata={"linkId": str(ln["_id"]), "studentUserId": body.studentUserId})
     return to_json({"representatives": await st.links_of(sid)})

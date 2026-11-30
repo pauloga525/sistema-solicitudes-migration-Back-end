@@ -76,7 +76,8 @@ def status_event(event_type: str, before: str, after: str, user: AuthUser | None
             "actor_role": user.role if user else "SYSTEM", "actor_ip": ip, "comment": comment}
 
 
-async def create_request(svc: RequestsService, dto: CreateRequestDTO, user: AuthUser, ip: str | None) -> dict[str, Any]:
+async def create_request(svc: RequestsService, dto: CreateRequestDTO, user: AuthUser, ip: str | None,
+                         extra_fields: dict[str, Any] | None = None) -> dict[str, Any]:
     """Creación del estudiante: candado → plazo → límites → reglas originales → inserción → evento."""
     from app.modules.system.submission_window import assert_open
     await assert_open()  # activación del sistema (fechas que define el administrador)
@@ -97,6 +98,7 @@ async def create_request(svc: RequestsService, dto: CreateRequestDTO, user: Auth
         from app.database.connection import get_database
         if (await get_database()["users"].find_one({"_id": user.oid}, {"testAccount": 1}) or {}).get("testAccount"):
             extra["isTest"] = True  # cuenta de prueba: puede pedir la materia de prueba; la solicitud queda marcada
+        extra.update(extra_fields or {})  # p. ej. tipo de documento (cédula o pasaporte)
         days = (await get_settings_doc()).get("dueDaysDefault")
         extra["dueAt"] = now + timedelta(days=int(days)) if days else None
         doc = await svc.create(dto, extra=extra)

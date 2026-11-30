@@ -373,8 +373,8 @@ def test_correo_de_prueba_y_reintento(client, superadmin, admin, aporte_activo, 
     sent = []
     monkeypatch.setattr(mail, "sender", lambda m: sent.append(m))
     assert superadmin.post("/superadmin/mail/retry-failed").json()["retried"] >= 1
-    for _ in range(50):
-        if mongo.email_outbox.find_one({"status": "enviado"}):
+    for _ in range(100):  # espera a que salgan todos (docente y representante)
+        if not mongo.email_outbox.find_one({"status": "pendiente"}):
             break
         asyncio.run(asyncio.sleep(0.05))
     assert sent and mongo.email_outbox.find_one({"to": "juanpl@uets.edu.ec"})["status"] == "enviado"

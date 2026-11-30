@@ -22,7 +22,7 @@ class PdfService:
         content = REQUEST_TYPE_METADATA[request["requestType"]].build_pdf_content(enriched)
         return merge_with_letterhead(content, letterhead_path(self.assets_dir, request.get("campus", "")))
 
-    async def generate_preview_pdf(self, dto: CreateRequestDTO) -> bytes:
+    async def generate_preview_pdf(self, dto: CreateRequestDTO, extra: dict | None = None) -> bytes:
         draft = {
             "requestNumber": "BORRADOR",
             "requestType": dto.requestType,
@@ -33,5 +33,6 @@ class PdfService:
             "paralelo": dto.paralelo,
             "campus": CAMPUS_BY_COURSE[dto.course].value,
             "payload": dto.payload,
+            **(extra or {}),
         }
         return await self.generate_request_pdf(draft)

@@ -146,3 +146,31 @@ def test_fechas_de_envio(client, auth, aporte_activo, mongo):
     assert client.get("/system/submission-window").json()["state"] == "sin_fechas"
     mongo.system_settings.update_many({}, {"$unset": {"submissionStart": "", "submissionEnd": ""}})
     reset_settings_cache()
+
+
+def test_estudiante_y_representante_con_pasaporte(client, aporte_activo, mongo):
+    """Estudiante o representante extranjero: se registran con pasaporte."""
+    from tests.conftest import REP_NAME, split_name
+    a = Actor(client, "10.0.0.9")
+    r = a.post("/auth/register", json={"email": "extranjero.est@uets.edu.ec", "password": "clave-estudiante-1",
+                                       "confirmPassword": "clave-estudiante-1"})
+    assert r.status_code == 201, r.text
+    base = {**split_name("Lucas Andres Silva Moreno"), "course": "5to", "paralelo": "B"}
+    # un pasaporte no pasa como cédula, y un pasaporte con símbolos no se acepta
+    assert a.put("/me/profile", json={**base, "cedula": "AB123456"}).status_code == 400
+    assert a.put("/me/profile", json={**base, "cedula": "AB#12", "docType": "pasaporte"}).status_code == 400
+    r = a.put("/me/profile", json={**base, "cedula": "ab 123-456", "docType": "pasaporte"})
+    assert r.status_code == 200, r.text
+    assert r.json()["profile"]["cedula"] == "AB123456" and r.json()["profile"]["docType"] == "pasaporte"
+    r = a.post("/me/representatives", json={**split_name(REP_NAME), "cedula": "P9876543", "docType": "pasaporte",
+                                            "phone": "0998765432", "email": "papa@gmail.com", "relationship": "Padre",
+                                            "isPrimary": True})
+    assert r.status_code == 201, r.text
+    rep = r.json()["representatives"][0]
+    assert rep["docType"] == "pasaporte" and rep["cedula"] == "P9876543"
+    r = a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": rep["linkId"],
+                                     "payload": {"subjects": ["Matemática"]}})
+    assert r.status_code == 201, r.text
+    req = mongo.requests.find_one({"requestNumber": r.json()["requestNumber"]})
+    assert req["studentDni"] == "AB123456" and req["representativeDocType"] == "pasaporte"
+    assert a.get(f"/me/requests/{r.json()['_id']}/pdf").content[:5] == b"%PDF-"

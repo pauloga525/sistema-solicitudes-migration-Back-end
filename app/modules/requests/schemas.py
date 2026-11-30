@@ -9,7 +9,7 @@ from app.modules.catalog import (
 )
 from app.modules.curriculum import ALL_SUBJECTS, TEST_SUBJECT
 from app.shared.validators import class_validator as cv
-from app.shared.validators.cedula import validate_ecuadorian_dni, validate_person_name
+from app.shared.validators.cedula import validate_any_identity, validate_ecuadorian_dni, validate_person_name
 
 
 class ProcesoMejoraPayloadDTO(StrictModel):
@@ -66,9 +66,9 @@ def create_request_schema(request_type: Any) -> cv.Schema:
     return cv.Schema((
         cv.Field("requestType", (cv.is_enum(REQUEST_TYPES),)),
         cv.Field("representativeName", _text(validate_person_name, _NAME_MSG)),
-        cv.Field("representativeDni", _text(validate_ecuadorian_dni, _DNI_MSG)),
+        cv.Field("representativeDni", _text(validate_any_identity, _DNI_MSG)),
         cv.Field("studentName", _text(validate_person_name, _NAME_MSG)),
-        cv.Field("studentDni", _text(validate_ecuadorian_dni, _DNI_MSG)),
+        cv.Field("studentDni", _text(validate_any_identity, _DNI_MSG)),
         cv.Field("course", (cv.is_enum(COURSES),)),
         cv.Field("paralelo", (cv.is_enum(PARALELOS),)),
         cv.Field("payload", (), nested=payload_schema),
