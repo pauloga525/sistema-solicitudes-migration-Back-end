@@ -61,14 +61,23 @@ def _text(validator=None, message: str = "") -> tuple:
     return extra + (cv.is_string(), cv.is_not_empty())
 
 
-def create_request_schema(request_type: Any) -> cv.Schema:
+def _trusted_doc(v: Any) -> bool:
+    import re
+    return bool(re.fullmatch(r"[A-Z0-9]{5,20}", str(v or "")))
+
+
+def create_request_schema(request_type: Any, trusted: bool = False) -> cv.Schema:
+    """`trusted=True`: los datos de identidad vienen del perfil guardado en el servidor (registro validado o base
+    oficial de la institución), así que no se vuelven a exigir el dígito verificador ni el formato de los nombres."""
     payload_schema = PAYLOAD_SCHEMA_BY_TYPE.get(request_type, PROCESO_MEJORA_PAYLOAD_SCHEMA)
+    dni = _text(_trusted_doc, _DNI_MSG) if trusted else _text(validate_any_identity, _DNI_MSG)
+    name = _text() if trusted else _text(validate_person_name, _NAME_MSG)
     return cv.Schema((
         cv.Field("requestType", (cv.is_enum(REQUEST_TYPES),)),
-        cv.Field("representativeName", _text(validate_person_name, _NAME_MSG)),
-        cv.Field("representativeDni", _text(validate_any_identity, _DNI_MSG)),
-        cv.Field("studentName", _text(validate_person_name, _NAME_MSG)),
-        cv.Field("studentDni", _text(validate_any_identity, _DNI_MSG)),
+        cv.Field("representativeName", name),
+        cv.Field("representativeDni", dni),
+        cv.Field("studentName", name),
+        cv.Field("studentDni", dni),
         cv.Field("course", (cv.is_enum(COURSES),)),
         cv.Field("paralelo", (cv.is_enum(PARALELOS),)),
         cv.Field("payload", (), nested=payload_schema),

@@ -160,7 +160,11 @@ async def google_login(body: GoogleLoginIn, request: Request, response: Response
     email = info["email"]
     user = await users.find_by_login(email)
     created = False
+    in_roster = False
     if user is None and not s.is_student_email(email):
+        from app.modules.students.roster import find_for_email
+        in_roster = bool(await find_for_email(email))  # estudiante de la base institucional con correo sin ".est"
+    if user is None and not s.is_student_email(email) and not in_roster:
         await _record_access_request(info, ip)
         raise AppError(403, STAFF_MESSAGE, code="STAFF_NOT_ENABLED")
     if user is None:

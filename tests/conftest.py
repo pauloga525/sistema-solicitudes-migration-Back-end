@@ -76,7 +76,7 @@ PER_TEST = ("requests", "counters", "aniolectivos", "solicitudconfigs", "student
             "rate_limits", "limit_locks", "request_limits", "limit_exceptions", "request_deadlines", "system_errors",
             "student_profiles", "representatives", "student_representatives", "access_requests",
             "teachers", "teacher_assignments", "teacher_tracking", "teacher_imports", "notifications", "email_outbox",
-            "teacher_tracking_events")
+            "teacher_tracking_events", "student_roster", "roster_imports")
 
 
 @pytest.fixture(autouse=True)

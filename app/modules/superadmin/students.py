@@ -131,13 +131,36 @@ async def student_detail(id_: str, request: Request, actor: AuthUser = Depends(r
     return to_json({"user": {"id": id_, "email": u.get("email"), "isActive": u.get("isActive", True),
                              "lastLoginAt": u.get("lastLoginAt"), "createdAt": u.get("createdAt"),
                              "forcePasswordChange": bool(u.get("forcePasswordChange")),
-                             "testAccount": bool(u.get("testAccount"))},
+                             "testAccount": bool(u.get("testAccount")), "allowManualProfile": bool(u.get("allowManualProfile")),
+                             "inRoster": bool(await _in_roster(u.get("email")))},
                     "profile": st.profile_out(prof), "representatives": reps,
                     "locks": {"student": st.student_data_locked(prof), "representative": st.rep_data_locked(prof, any(r["isPrimary"] for r in reps)),
                               "unlockedAt": prof and prof.get("unlockedAt"), "unlockReason": prof and prof.get("unlockReason")},
                     "requestsByStatus": by_status,
                     "requests": [{k: r.get(k) for k in ("_id", "requestNumber", "requestType", "status", "createdAt", "dueAt")}
                                  for r in reqs[:20]]})
+
+
+async def _in_roster(email: str | None) -> bool:
+    from app.modules.students.roster import find_for_email
+    return bool(await find_for_email(email))
+
+
+class ManualIn(StrictModel):
+    enabled: bool
+
+
+@router.post("/students/{id_}/manual-profile")
+async def set_manual_profile(id_: str, body: ManualIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    """Estudiante que no está en la base institucional: se le permite llenar sus datos a mano."""
+    oid = parse_object_id(id_)
+    res = await get_database()["users"].update_one({"_id": oid, "role": "STUDENT"},
+                                                   {"$set": {"allowManualProfile": body.enabled, "updatedAt": utcnow()}})
+    if not res.matched_count:
+        raise NotFound("Estudiante no encontrado")
+    u = await get_database()["users"].find_one({"_id": oid}, {"email": 1, "role": 1})
+    await audit(actor, request, "MANUAL_PROFILE_ALLOWED", target=u, metadata={"enabled": body.enabled})
+    return {"allowManualProfile": body.enabled}
 
 
 class TestAccountIn(StrictModel):

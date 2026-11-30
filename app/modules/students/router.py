@@ -89,12 +89,72 @@ async def _audit(user: AuthUser, request: Request, event: str, metadata: dict | 
 
 
 # ── perfil ────────────────────────────────────────────────────────────────────
+async def _roster_state(user: AuthUser, prof: dict | None) -> dict:
+    """Solo para quien aún no tiene datos: los de la base institucional (para confirmar) o si debe pedir ayuda."""
+    from app.modules.students import roster as rs
+    if prof:
+        return {"roster": None, "rosterMissing": False, "manualAllowed": True}
+    found = await rs.find_for_email(user.email)
+    if found:
+        return {"roster": {"student": found["student"],
+                           "representatives": [{k: x.get(k) for k in ("relationship", "names", "docType", "cedula", "phone",
+                                                                      "email", "isPrimary")} for x in found["representatives"]]},
+                "rosterMissing": False, "manualAllowed": False}
+    u = await get_database()["users"].find_one({"_id": user.oid}, {"allowManualProfile": 1})
+    active = await rs.roster_active()
+    return {"roster": None, "rosterMissing": active, "manualAllowed": (not active) or bool((u or {}).get("allowManualProfile"))}
+
+
 @router.get("/profile")
 async def get_profile(user: AuthUser = Depends(require_student)):
     prof = await st.get_profile(user.oid)
     reps = await st.links_of(user.oid)
     return to_json({"email": user.email, "profile": st.profile_out(prof), "representatives": reps,
-                    "relationships": list(st.RELATIONSHIPS), "locks": await _locks(user)})
+                    "relationships": list(st.RELATIONSHIPS), "locks": await _locks(user), **await _roster_state(user, prof)})
+
+
+class ConfirmIn(StrictModel):
+    course: CourseLiteral
+    paralelo: ParaleloLiteral
+    specialty: Literal[tuple(SPECIALTIES)] | None = None  # type: ignore[valid-type]
+
+
+@router.post("/profile/confirm")
+async def confirm_profile(body: ConfirmIn, request: Request, user: AuthUser = Depends(require_student)):
+    """El estudiante confirma los datos de la base institucional y elige curso, paralelo (y especialidad)."""
+    from app.modules.students import roster as rs
+    if await st.get_profile(user.oid):
+        raise AppError(409, "Tus datos ya están registrados.", code="PROFILE_EXISTS")
+    found = await rs.find_for_email(user.email)
+    if not found:
+        raise AppError(404, "No encontramos tus datos en la base de la institución. Comunícate con secretaría.",
+                       code="ROSTER_NOT_FOUND")
+    spec = body.specialty if body.course in BACH_COURSES else None
+    if body.course in BACH_COURSES and not spec:
+        raise BadRequest("Elige tu especialidad")
+    if body.paralelo not in paralelos_for(body.course, spec):
+        raise BadRequest("El paralelo no corresponde al curso" + (" y la especialidad" if spec else "") + " elegidos")
+    s = found["student"]
+    await st.save_profile(user.oid, {"firstNames": s["firstNames"], "lastNames": s["lastNames"], "names": s["names"],
+                                     "cedula": s["cedula"], "docType": s["docType"], "course": body.course,
+                                     "paralelo": body.paralelo, "specialty": spec})
+    await get_database()["student_profiles"].update_one({"userId": user.oid}, {"$set": {"fromRoster": True}})
+    own = s["cedula"]
+    for x in sorted(found["representatives"], key=lambda r: not r.get("isPrimary")):
+        if x["cedula"] == own:
+            continue
+        rep, _ = await st.upsert_representative({k: x.get(k) for k in ("names", "firstNames", "lastNames", "cedula", "phone",
+                                                                        "email", "docType")}, user.oid)
+        try:
+            await st.link(user.oid, rep["_id"], x["relationship"], bool(x.get("isPrimary")), user.user_id)
+        except AppError:
+            pass  # ya vinculado (p. ej. el mismo documento para padre y madre)
+    done = await st.refresh_completion(user.oid)
+    await _relock_rep(user)
+    await _audit(user, request, "PROFILE_CONFIRMED_FROM_ROSTER")
+    prof = await st.get_profile(user.oid)
+    return to_json({"profile": st.profile_out(prof), "representatives": await st.links_of(user.oid), "completed": done,
+                    "locks": await _locks(user)})
 
 
 async def _locks(user: AuthUser) -> dict:
@@ -115,6 +175,13 @@ async def _relock_rep(user: AuthUser) -> None:
 
 @router.put("/profile")
 async def put_profile(body: ProfileIn, request: Request, user: AuthUser = Depends(require_student)):
+    if not await st.get_profile(user.oid):
+        state = await _roster_state(user, None)
+        if state["roster"]:
+            raise AppError(409, "Tus datos ya están cargados por la institución: solo confírmalos.", code="USE_ROSTER")
+        if not state["manualAllowed"]:
+            raise AppError(403, "No encontramos tus datos en la base de la institución. Comunícate con secretaría.",
+                           code="ROSTER_NOT_FOUND")
     data = body.model_dump()
     data["names"] = st.full_name(data["firstNames"], data["lastNames"], "del estudiante")
     data["firstNames"], data["lastNames"] = (_norm_name(data["firstNames"]), _norm_name(data["lastNames"]))
@@ -209,7 +276,7 @@ async def build_dto(user: AuthUser, body: MyRequestIn) -> CreateRequestDTO:
     raw = {"requestType": body.requestType, "representativeName": st.dec(rep.get("namesEnc")),
            "representativeDni": st.dec(rep.get("cedulaEnc")), "studentName": p["names"], "studentDni": p["cedula"],
            "course": p["course"], "paralelo": p["paralelo"], "payload": body.payload}
-    return validate_dto(create_request_schema(body.requestType), raw, CreateRequestDTO)  # type: ignore[return-value]
+    return validate_dto(create_request_schema(body.requestType, trusted=True), raw, CreateRequestDTO)  # type: ignore[return-value]
 
 
 async def _doc_types(user: AuthUser, body: MyRequestIn) -> dict:
