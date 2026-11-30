@@ -479,3 +479,10 @@ def test_cors_allowlist(client):
 def test_padron_excel_danado_400(client, auth):
     r = client.post("/padron/import", headers=auth, files={"file": ("p.xlsx", b"PK\x03\x04basura-no-es-zip")})
     assert r.status_code == 400 and r.json()["message"] == "No se pudo leer el archivo Excel."
+
+
+def test_cedula_exterior_codigo_30():
+    from app.shared.validators.cedula import validate_ecuadorian_dni as v
+    assert v("3050374721")          # ecuatoriano registrado en el exterior
+    assert not v("3050374722")      # dígito verificador incorrecto
+    assert not v("2550374721") and not v("3150374721")  # códigos de provincia inexistentes

@@ -13,7 +13,8 @@ def validate_ecuadorian_dni(dni: str) -> bool:
     if not re.fullmatch(r"\d{10}", dni or ""):
         return False
     province = int(dni[0:2])
-    if province < 1 or province > 24:
+    # 01–24: provincias; 30: ecuatorianos registrados en el exterior (Registro Civil).
+    if not (1 <= province <= 24 or province == 30):
         return False
     if int(dni[2]) >= 6:
         return False
