@@ -526,3 +526,35 @@ def test_cierre_de_envios_no_bloquea_al_personal(client, superadmin, admin, goog
     assert t.post("/teacher/items/track", json={"ids": [iid], "track": "evaluado"}).status_code == 200
     assert admin.get(f"/evaluations/request/{rid}").status_code == 200
     assert superadmin.get("/superadmin/requests").status_code == 200
+
+
+def test_agregar_docente_y_filtros(client, superadmin, mongo):
+    """El SUPERADMIN agrega un docente directamente y filtra la lista por materia, curso y paralelo."""
+    importar(superadmin)
+    # validaciones
+    assert superadmin.post("/superadmin/teachers", json={"name": "Nuevo Docente", "email": "x@gmail.com"}).status_code == 400
+    assert superadmin.post("/superadmin/teachers", json={"name": "Nuevo Docente", "email": "a.est@uets.edu.ec"}).status_code == 400
+    assert superadmin.post("/superadmin/teachers", json={"name": "Solo", "email": "solo@uets.edu.ec"}).status_code == 400
+    r = superadmin.post("/superadmin/teachers", json={"name": "Otra Persona", "email": "juanpl@uets.edu.ec"})
+    assert r.status_code == 409 and "Juan" in r.json()["message"]
+    # mismo nombre que uno del distributivo sin correo (otro orden de palabras)
+    r = superadmin.post("/superadmin/teachers", json={"name": "Byron Geovany Ruiz Chacón", "email": "byronrc@uets.edu.ec"})
+    assert r.status_code == 409 and "pon su correo" in r.json()["message"]
+    # alta correcta: crea la cuenta y queda como docente manual
+    r = superadmin.post("/superadmin/teachers", json={"name": "  maría   josé  andrade  ", "email": "MJAndrade@uets.edu.ec"})
+    assert r.status_code == 201, r.text
+    d = r.json()
+    assert d["name"] == "María José Andrade" and d["manual"] and d["account"]["role"] == "TEACHER" and d["assignments"] == []
+    assert mongo.users.find_one({"email": "mjandrade@uets.edu.ec"})["role"] == "TEACHER"
+    assert mongo.user_events.count_documents({"eventType": "TEACHER_CREATED"}) == 1
+    # una nueva importación no lo quita
+    importar(superadmin)
+    assert mongo.teachers.find_one({"email": "mjandrade@uets.edu.ec"})["active"]
+    # filtros
+    names = lambda q: sorted(t["name"] for t in superadmin.get("/superadmin/teachers", params=q).json()["rows"])  # noqa: E731
+    assert len(names({"subject": "Matemática"})) == 1 and "Juan" in names({"subject": "Matemática"})[0]
+    assert len(names({"course": "5to", "paralelo": "B"})) == 3
+    assert names({"course": "5to", "paralelo": "A", "subject": "Inglés"}) == []
+    assert len(names({"course": "3ro_Bach"})) == 1
+    st = register_student(client)
+    assert st.post("/superadmin/teachers", json={"name": "Nuevo Docente", "email": "nd@uets.edu.ec"}).status_code == 403

@@ -96,9 +96,9 @@ async def _roster_state(user: AuthUser, prof: dict | None) -> dict:
         return {"roster": None, "rosterMissing": False, "manualAllowed": True}
     found = await rs.find_for_email(user.email)
     if found:
-        return {"roster": {"student": found["student"],
-                           "representatives": [{k: x.get(k) for k in ("relationship", "names", "docType", "cedula", "phone",
-                                                                      "email", "isPrimary")} for x in found["representatives"]]},
+        # Los datos del representante NO se envían: el estudiante debe escribirlos y se comparan en el servidor
+        # (así el representante es quien autoriza; el estudiante es menor de edad).
+        return {"roster": {"student": found["student"], "hasRepresentative": bool(found["representatives"])},
                 "rosterMissing": False, "manualAllowed": False}
     u = await get_database()["users"].find_one({"_id": user.oid}, {"allowManualProfile": 1})
     active = await rs.roster_active()
@@ -117,6 +117,47 @@ class ConfirmIn(StrictModel):
     course: CourseLiteral
     paralelo: ParaleloLiteral
     specialty: Literal[tuple(SPECIALTIES)] | None = None  # type: ignore[valid-type]
+    # Datos del representante legal, escritos por el estudiante (se comparan con la base de la institución).
+    repDocType: Literal["cedula", "pasaporte"] = "cedula"
+    repCedula: str | None = Field(None, min_length=5, max_length=24)
+    repEmail: str | None = Field(None, min_length=5, max_length=254)
+    repPhone: str | None = Field(None, min_length=7, max_length=20)
+
+
+REL_ART = {"Padre": "el padre", "Madre": "la madre"}
+
+
+def _match_representative(found: dict, body: ConfirmIn) -> dict | None:
+    """El representante escrito debe ser el representante legal registrado (cédula, correo y celular).
+    Devuelve el representante de la base que coincide, o lanza el error que debe ver el estudiante."""
+    from app.modules.students import roster as rs
+    from app.shared.validators.cedula import normalize_identity
+    reps = found.get("representatives") or []
+    if not reps:
+        return None
+    if not (body.repCedula and body.repEmail and body.repPhone):
+        raise BadRequest("Escribe el documento, el correo y el celular de tu representante legal.")
+    legal = [x for x in reps if x.get("legal")] or reps  # si nadie figura como legal, vale cualquiera de los dos
+    num = normalize_identity(body.repCedula, body.repDocType)
+    match = next((x for x in legal if normalize_identity(x["cedula"], x.get("docType") or "cedula") == num), None)
+    if not match:
+        other = next((x for x in reps if normalize_identity(x["cedula"], x.get("docType") or "cedula") == num), None)
+        if other and legal:
+            who = REL_ART.get(legal[0]["relationship"], "tu representante legal")
+            raise AppError(400, f"Ingresaste los datos de {REL_ART.get(other['relationship'], 'otro familiar')}. "
+                                f"El representante legal registrado en la institución es {who}: ingresa sus datos.",
+                           code="REP_NOT_LEGAL")
+        raise AppError(400, "El número de documento no coincide con el del representante registrado en la institución.",
+                       code="REP_DOC_MISMATCH")
+    if match.get("email") and match["email"].strip().lower() != body.repEmail.strip().lower():
+        raise AppError(400, "El correo del representante registrado en la institución no coincide con el ingresado.",
+                       code="REP_EMAIL_MISMATCH")
+    known = {rs.phone_key(p) for p in (match.get("phones") or []) + ([match["phone"]] if match.get("phone") else [])}
+    known.discard("")
+    if known and rs.phone_key(body.repPhone) not in known:
+        raise AppError(400, "El número de celular del representante registrado en la institución no coincide con el ingresado.",
+                       code="REP_PHONE_MISMATCH")
+    return match
 
 
 @router.post("/profile/confirm")
@@ -134,21 +175,25 @@ async def confirm_profile(body: ConfirmIn, request: Request, user: AuthUser = De
         raise BadRequest("Elige tu especialidad")
     if body.paralelo not in paralelos_for(body.course, spec):
         raise BadRequest("El paralelo no corresponde al curso" + (" y la especialidad" if spec else "") + " elegidos")
+    from app.modules.system.service import enforce_rate_limit
+    await enforce_rate_limit("ROSTER_CONFIRM", user.user_id,
+                             "Hiciste muchos intentos seguidos. Espera unos minutos y revisa los datos con tu representante.")
+    try:
+        rep_match = _match_representative(found, body)
+    except AppError as exc:
+        await _audit(user, request, "ROSTER_REP_MISMATCH", {"code": exc.code})
+        raise
     s = found["student"]
     await st.save_profile(user.oid, {"firstNames": s["firstNames"], "lastNames": s["lastNames"], "names": s["names"],
                                      "cedula": s["cedula"], "docType": s["docType"], "course": body.course,
                                      "paralelo": body.paralelo, "specialty": spec})
     await get_database()["student_profiles"].update_one({"userId": user.oid}, {"$set": {"fromRoster": True}})
-    own = s["cedula"]
-    for x in sorted(found["representatives"], key=lambda r: not r.get("isPrimary")):
-        if x["cedula"] == own:
-            continue
-        rep, _ = await st.upsert_representative({k: x.get(k) for k in ("names", "firstNames", "lastNames", "cedula", "phone",
-                                                                        "email", "docType")}, user.oid)
-        try:
-            await st.link(user.oid, rep["_id"], x["relationship"], bool(x.get("isPrimary")), user.user_id)
-        except AppError:
-            pass  # ya vinculado (p. ej. el mismo documento para padre y madre)
+    if rep_match and rep_match["cedula"] != s["cedula"]:
+        # Solo se vincula el representante legal que el estudiante escribió y se verificó: es quien autoriza.
+        data = {k: rep_match.get(k) for k in ("names", "firstNames", "lastNames", "cedula", "docType")}
+        data.update({"phone": body.repPhone and re.sub(r"\D", "", body.repPhone), "email": (body.repEmail or "").strip().lower()})
+        rep, _ = await st.upsert_representative(data, user.oid)
+        await st.link(user.oid, rep["_id"], rep_match["relationship"], True, user.user_id)
     done = await st.refresh_completion(user.oid)
     await _relock_rep(user)
     await _audit(user, request, "PROFILE_CONFIRMED_FROM_ROSTER")

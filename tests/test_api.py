@@ -275,12 +275,10 @@ def test_ver_detalle_no_aprueba(client, student, aporte_activo, auth):
     assert r.json()["status"] == "en_revision"  # abrir solo visualiza
     assert client.get(f"/requests/{rid}/pdf", headers=auth).status_code == 200
     assert client.get(f"/requests/{rid}", headers=auth).json()["status"] == "en_revision"
+    # la administración ya no la aprueba a mano: se aprueba cuando el docente programa la evaluación
     r = client.patch(f"/requests/{rid}/status", headers=auth, json={"status": "aprobado"})
-    assert r.status_code == 200 and r.json()["status"] == "aprobado"
-    # Máquina de estados (C5): un ADMIN ya no puede devolver una aprobada a pendiente; solo el SUPERADMIN corrige.
-    r = client.patch(f"/requests/{rid}/status", headers=auth, json={"status": "pendiente"})
-    assert r.status_code == 409 and r.json()["code"] == "INVALID_TRANSITION"
-    assert client.get(f"/requests/{rid}", headers=auth).json()["status"] == "aprobado"
+    assert r.status_code == 409 and r.json()["code"] == "APPROVED_BY_SCHEDULE"
+    assert client.get(f"/requests/{rid}", headers=auth).json()["status"] == "en_revision"
 
 
 def test_motivo_de_rechazo(client, student, aporte_activo, auth, mongo):

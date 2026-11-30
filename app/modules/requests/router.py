@@ -38,12 +38,43 @@ def pdf_service() -> PdfService:
     return PdfService(get_settings().assets_dir)
 
 
-def _create_dto(body) -> CreateRequestDTO:
+
+async def _student_dto(user: AuthUser, body) -> tuple[CreateRequestDTO, dict | None]:
+    """Formulario del estudiante: valida, comprueba que la identidad sea la de su perfil y devuelve el tipo de documento.
+
+    Si el formato estricto falla (cédula oficial de secretaría que no pasa el dígito verificador, nombre con un solo
+    apellido…), se acepta solo cuando documentos y nombres son exactamente los guardados en el servidor; si no, se
+    responde el error original.
+    """
+    from app.core.exceptions import BadRequest
+    from app.modules.students import service as st
     rt = body.get("requestType") if isinstance(body, dict) else None
-    return validate_dto(create_request_schema(rt), body, CreateRequestDTO)  # type: ignore[return-value]
+    try:
+        dto = validate_dto(create_request_schema(rt), body, CreateRequestDTO)
+        strict_error = None
+    except BadRequest as exc:
+        strict_error = exc
+        try:
+            dto = validate_dto(create_request_schema(rt, trusted=True), body, CreateRequestDTO)
+        except BadRequest:
+            raise exc from None
+    try:
+        prof, rep = await _assert_identity(user, dto)  # type: ignore[arg-type]
+    except AppError:
+        if strict_error:
+            raise strict_error from None
+        raise
+    if strict_error:
+        same = lambda a, b: " ".join(str(a or "").split()).casefold() == " ".join(str(b or "").split()).casefold()  # noqa: E731
+        if not (same(dto.studentName, (st.profile_out(prof) or {}).get("names"))  # type: ignore[attr-defined]
+                and same(dto.representativeName, st.dec(rep.get("namesEnc")))):  # type: ignore[attr-defined]
+            raise strict_error
+    sd, rd = prof.get("docType") or "cedula", rep.get("docType") or "cedula"
+    extra = {"studentDocType": sd, "representativeDocType": rd} if "pasaporte" in (sd, rd) else None
+    return dto, extra  # type: ignore[return-value]
 
 
-async def _assert_identity(user: AuthUser, dto: CreateRequestDTO) -> None:
+async def _assert_identity(user: AuthUser, dto: CreateRequestDTO) -> tuple[dict, dict]:
     """Contrato original del formulario, ahora con sesión de estudiante: la identidad debe coincidir con su perfil."""
     from app.database.connection import get_database
     from app.modules.students import service as st
@@ -57,15 +88,15 @@ async def _assert_identity(user: AuthUser, dto: CreateRequestDTO) -> None:
     rep = await get_database()["representatives"].find_one({"_id": {"$in": rep_ids}, "cedulaHash": hash_field(dto.representativeDni)})
     if prof.get("cedulaHash") != hash_field(dto.studentDni) or not rep:
         raise AppError(403, "Los datos de la solicitud no coinciden con tu perfil o tus representantes.", code="IDENTITY_MISMATCH")
+    return prof, rep
 
 
 @router.post("", status_code=201, dependencies=[Depends(Throttle("RequestsController.create", 10))])
 async def create(request: Request, body=Depends(json_body), svc: RequestsService = Depends(service)):
     user = await require_student(request, await _active(request))
-    dto = _create_dto(body)
-    await _assert_identity(user, dto)
+    dto, extra = await _student_dto(user, body)
     from app.modules.requests.workflow import create_request
-    return JSONResponse(status_code=201, content=to_json(await create_request(svc, dto, user, client_ip(request))))
+    return JSONResponse(status_code=201, content=to_json(await create_request(svc, dto, user, client_ip(request), extra_fields=extra)))
 
 
 @router.post("/preview", status_code=201, dependencies=[Depends(Throttle("RequestsController.previewPdf"))])
@@ -73,9 +104,11 @@ async def preview(request: Request, body=Depends(json_body), pdf: PdfService = D
     user = await require_student(request, await _active(request))
     from app.modules.system.submission_window import assert_open
     await assert_open()
-    dto = _create_dto(body)
-    await _assert_identity(user, dto)
-    return Response(content=await pdf.generate_preview_pdf(dto), status_code=201, media_type="application/pdf",
+    dto, extra = await _student_dto(user, body)
+    # El plazo del tipo de solicitud se avisa ya en la vista previa, no recién al enviar.
+    from app.modules.limits import service as limits
+    await limits.assert_within_deadline(dto.requestType, await limits.current_period())
+    return Response(content=await pdf.generate_preview_pdf(dto, extra), status_code=201, media_type="application/pdf",
                     headers={"Content-Disposition": 'inline; filename="preview.pdf"'})
 
 

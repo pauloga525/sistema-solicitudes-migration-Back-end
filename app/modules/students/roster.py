@@ -87,6 +87,17 @@ def _doc(kind: Any, number: Any) -> tuple[str, str] | None:
     return "pasaporte", normalize_passport(n)  # PAS, NIE y otros documentos extranjeros
 
 
+def phones_of(v: Any) -> list[str]:
+    """Todos los números de la celda ('2999999/0999999999/' → ['2999999', '0999999999'])."""
+    return [d for d in (re.sub(r"\D", "", p) for p in re.split(r"[/,;\s]+", _s(v)) if p) if len(d) >= 7]
+
+
+def phone_key(v: Any) -> str:
+    """Comparación de celulares: últimos 9 dígitos (0991234567 = +593991234567 = 991234567)."""
+    d = re.sub(r"\D", "", _s(v))
+    return d[-9:] if len(d) >= 9 else d
+
+
 def _phone(v: Any) -> str | None:
     """'2999999/0999999999/' → el primer celular (09…), o el primer número válido."""
     parts = [re.sub(r"\D", "", p) for p in re.split(r"[/,;\s]+", _s(v)) if p]
@@ -156,7 +167,7 @@ def parse_roster(content: bytes) -> dict[str, Any]:
                 continue
             rf, rl = _title(pn), _title(" ".join(x for x in (_s(pa1), _s(pa2)) if x))
             reps.append({"relationship": rel, "firstNames": rf, "lastNames": rl, "names": f"{rf} {rl}".strip(),
-                         "docType": d[0], "cedula": d[1], "phone": _phone(ptel),
+                         "docType": d[0], "cedula": d[1], "phone": _phone(ptel), "phones": phones_of(ptel),
                          "email": _s(pmail).lower() or None, "legal": _s(plegal).upper() == "SI"})
         if not reps:
             problems["sin_representante"] += 1

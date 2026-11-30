@@ -76,17 +76,33 @@ def test_importar_y_confirmar(client, superadmin, aporte_activo, mongo):
     assert r.status_code == 201
     p = a.get("/me/profile").json()
     assert p["profile"] is None and p["roster"]["student"]["names"] == "Lucas Andres Silva Moreno"
-    reps = {x["relationship"]: x for x in p["roster"]["representatives"]}
-    assert reps["Madre"]["isPrimary"] and reps["Madre"]["docType"] == "pasaporte" and reps["Padre"]["phone"] == "0991234567"
+    # los datos de los padres no se muestran: el estudiante los escribe y se comparan en el servidor
+    assert "representatives" not in p["roster"] and p["roster"]["hasRepresentative"] is True
+    assert "X1234567" not in str(p) and "ana@hotmail.com" not in str(p)
     assert a.put("/me/profile", json={"firstNames": "Otro", "lastNames": "Nombre Distinto", "cedula": "0109876540",
                                       "course": "7mo", "paralelo": "E"}).status_code == 409
-    assert a.post("/me/profile/confirm", json={"course": "7mo", "paralelo": "Z"}).status_code == 400
-    r = a.post("/me/profile/confirm", json={"course": "7mo", "paralelo": "E"})
+    base = {"course": "7mo", "paralelo": "E"}
+    assert a.post("/me/profile/confirm", json={**base, "paralelo": "Z"}).status_code == 400
+    assert a.post("/me/profile/confirm", json=base).status_code == 400  # faltan los datos del representante
+    madre = {"repDocType": "pasaporte", "repCedula": "x1234567", "repEmail": "ANA@hotmail.com ", "repPhone": "+593 99 765 4321"}
+    # datos del padre, pero la representante legal es la madre
+    r = a.post("/me/profile/confirm", json={**base, "repDocType": "cedula", "repCedula": "0111222337",
+                                            "repEmail": "pedro@gmail.com", "repPhone": "0991234567"})
+    assert r.status_code == 400 and r.json()["code"] == "REP_NOT_LEGAL" and "la madre" in r.json()["message"]
+    r = a.post("/me/profile/confirm", json={**base, **madre, "repEmail": "otra@gmail.com"})
+    assert r.status_code == 400 and r.json()["message"] == "El correo del representante registrado en la institución no coincide con el ingresado."
+    r = a.post("/me/profile/confirm", json={**base, **madre, "repPhone": "0990000000"})
+    assert r.status_code == 400 and r.json()["code"] == "REP_PHONE_MISMATCH"
+    r = a.post("/me/profile/confirm", json={**base, "repDocType": "cedula", "repCedula": "0102030400",
+                                            "repEmail": "x@gmail.com", "repPhone": "0991112223"})
+    assert r.status_code == 400 and r.json()["code"] == "REP_DOC_MISMATCH"
+    assert mongo.student_profiles.count_documents({}) == 1  # los intentos fallidos no guardan nada (solo el estudiante previo)
+    r = a.post("/me/profile/confirm", json={**base, **madre})
     assert r.status_code == 200, r.text
     assert r.json()["completed"] is True and r.json()["profile"]["cedula"] == "0109876540"
     links = r.json()["representatives"]
-    assert len(links) == 2 and next(x for x in links if x["isPrimary"])["relationship"] == "Madre"
-    assert a.post("/me/profile/confirm", json={"course": "7mo", "paralelo": "E"}).status_code == 409
+    assert len(links) == 1 and links[0]["isPrimary"] and links[0]["relationship"] == "Madre"  # solo la representante legal
+    assert a.post("/me/profile/confirm", json={**base, **madre}).status_code == 409
     rid = next(x for x in links if x["isPrimary"])["linkId"]
     r = a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": rid,
                                      "payload": {"subjects": ["Matemática"]}})
@@ -114,9 +130,21 @@ def test_cedula_oficial_que_no_pasa_verificacion_puede_solicitar(client, superad
     a = Actor(client, "10.0.0.6")
     a.post("/auth/register", json={"email": "ana.ruiz.est@uets.edu.ec", "password": "clave-estudiante-1",
                                    "confirmPassword": "clave-estudiante-1"})
-    r = a.post("/me/profile/confirm", json={"course": "5to", "paralelo": "B"})
+    r = a.post("/me/profile/confirm", json={"course": "5to", "paralelo": "B", "repCedula": "0102030400",
+                                            "repEmail": "rosa@gmail.com", "repPhone": "0991112223"})
     assert r.status_code == 200, r.text
-    link = r.json()["representatives"][0]["linkId"]
+    # Formulario (rutas /requests): vista previa y envío con la cédula oficial, nombres tomados del servidor
+    form = {"requestType": "proceso_mejora", "representativeName": "Rosa Ruiz", "representativeDni": "0102030400",
+            "studentName": "Ana Ruiz", "studentDni": "0107056539", "course": "5to", "paralelo": "B",
+            "payload": {"subjects": ["Matemática"]}}
+    r = a.post("/requests/preview", json=form)
+    assert r.status_code == 201 and r.headers["content-type"] == "application/pdf", r.text
+    assert a.post("/requests/preview", json={**form, "studentDni": "0109876540"}).status_code in (400, 403)  # identidad ajena
+    assert a.post("/requests/preview", json={**form, "studentDni": "<x>"}).status_code == 400
+    assert a.post("/requests", json={**form, "studentName": "Otro Nombre"}).status_code == 400  # solo datos del servidor
+    r = a.post("/requests", json={**form, "studentName": " ana  ruiz "})
+    assert r.status_code == 201, r.text
+    link = a.get("/me/profile").json()["representatives"][0]["linkId"]
     r = a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": link,
-                                     "payload": {"subjects": ["Matemática"]}})
+                                     "payload": {"subjects": ["Inglés"]}})
     assert r.status_code == 201, r.text

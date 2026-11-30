@@ -21,7 +21,7 @@ from app.modules.auth.schemas import StrictModel
 from app.modules.catalog import BACH_COURSES, COURSES, SPECIALTIES, paralelos_for
 from app.modules.curriculum import TEST_SUBJECT, specialty_of, subjects_for
 from app.modules.superadmin.common import audit, page_args, paged
-from app.modules.teachers.importer import EMAIL_RE, build_preview
+from app.modules.teachers.importer import EMAIL_RE, build_preview, title, tokens
 from app.modules.users import repository as users
 from app.shared.middleware.memory_multipart import read_files
 from app.shared.serialization import to_json
@@ -149,6 +149,7 @@ async def confirm(body: ConfirmIn, request: Request, actor: AuthUser = Depends(r
 # ── lista y correo ───────────────────────────────────────────────────────────
 @router.get("")
 async def list_teachers(q: str | None = None, status: str = "activos", page: int = 1, pageSize: int = 25,
+                        course: str | None = None, paralelo: str | None = None, subject: str | None = None,
                         _: AuthUser = Depends(require_superadmin)):
     query: dict[str, Any] = {"active": True}
     if status == "sin_correo":
@@ -160,6 +161,12 @@ async def list_teachers(q: str | None = None, status: str = "activos", page: int
     if q and q.strip():
         rx = {"$regex": re.escape(q.strip()), "$options": "i"}
         query["$or"] = [{"name": rx}, {"email": rx}]
+    # Filtro por materia, curso y paralelo (asignaciones activas).
+    af: dict[str, Any] = {k: v.strip() for k, v in (("course", course), ("paralelo", paralelo), ("subject", subject))
+                          if v and v.strip() and len(v) <= 120}
+    if af:
+        ids = await db()["teacher_assignments"].distinct("teacherId", {**af, "active": True})
+        query["_id"] = {"$in": ids}
     p, ps = page_args(page, pageSize)
     total = await db()["teachers"].count_documents(query)
     rows = await db()["teachers"].find(query).sort("name", 1).skip((p - 1) * ps).limit(ps).to_list(ps)
@@ -176,6 +183,40 @@ async def list_teachers(q: str | None = None, status: str = "activos", page: int
     last = await db()["teacher_imports"].find_one({"status": "aplicada"}, sort=[("appliedAt", -1)])
     return to_json({**paged(out, total, p, ps), "totals": totals,
                     "lastImport": {"at": last["appliedAt"], "summary": last.get("summary")} if last else None})
+
+
+class NewTeacherIn(StrictModel):
+    name: str = Field(min_length=3, max_length=120)
+    email: str = Field(min_length=5, max_length=254)
+
+
+@router.post("", status_code=201)
+async def create_teacher(body: NewTeacherIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    """Agrega un docente a mano (no viene del distributivo). Una nueva importación no lo quita."""
+    name = title(" ".join(body.name.split()))
+    if len(tokens(name)) < 2:
+        raise BadRequest("Escribe nombres y apellidos del docente.")
+    email = _email(body.email)
+    same = await db()["teachers"].find_one({"email": email}, {"name": 1, "active": 1})
+    if same:
+        raise Conflict(f"Ese correo ya pertenece al docente {same.get('name')}"
+                       f"{'' if same.get('active', True) else ' (inactivo)'}. Búscalo en la lista.")
+    key = sorted(tokens(name))
+    async for t in db()["teachers"].find({}, {"name": 1, "email": 1}):
+        if sorted(tokens(t.get("name"))) == key:
+            raise Conflict(f"Ya existe el docente {t.get('name')}"
+                           f"{': ábrelo y pon su correo.' if not t.get('email') else ' con otro correo. Búscalo en la lista.'}")
+    u = await users.find_by_login(email)
+    if u and u.get("role") == "STUDENT":
+        raise AppError(409, "Ese correo pertenece a una cuenta de estudiante.", code="EMAIL_IS_STUDENT")
+    now = utcnow()
+    oid = ObjectId()
+    doc = {"_id": oid, "nameKey": f"MANUAL:{oid}", "name": name, "email": email, "active": True, "manual": True,
+           "userId": None, "createdAt": now, "updatedAt": now, "createdBy": actor.user_id}
+    await db()["teachers"].insert_one(doc)
+    result = await _link_user(doc)
+    await audit(actor, request, "TEACHER_CREATED", metadata={"teacherId": str(oid), "name": name, "email": email, "account": result})
+    return await _detail(await _teacher(str(oid)))
 
 
 @router.get("/catalog")

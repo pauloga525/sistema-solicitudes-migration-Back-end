@@ -7,7 +7,7 @@ from typing import Any
 
 from bson import ObjectId
 
-from app.core.exceptions import BadRequest, Conflict, NotFound
+from app.core.exceptions import AppError, BadRequest, Conflict, NotFound
 from app.modules.catalog import CAMPUS_BY_COURSE, RequestStatus
 from app.modules.plazos.service import PlazosService
 from app.modules.requests.repository import CounterRepository, RequestRepository
@@ -157,6 +157,12 @@ class RequestsService:
         if current is None:
             raise NotFound(f"Solicitud con id {id_} no encontrada")
         assert_admin_transition(current["status"], status)
+        if (status == RequestStatus.APROBADO.value and current.get("requestType") == "proceso_mejora"
+                and current["status"] != status):
+            # La Evaluación de Mejora queda aprobada sola cuando el docente programa la evaluación (pedido de la
+            # institución). La administración puede negarla; el SUPERADMIN corrige estados en su panel.
+            raise AppError(409, "Esta solicitud se aprueba automáticamente cuando el docente programa la evaluación.",
+                           code="APPROVED_BY_SCHEDULE")
         update: dict[str, Any] = {"status": status}
         # El motivo solo se graba al rechazar con uno; nunca se borra un motivo previo.
         if status == RequestStatus.RECHAZADO.value and reason:

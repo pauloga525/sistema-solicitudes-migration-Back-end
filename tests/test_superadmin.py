@@ -245,6 +245,13 @@ def test_plazo_vencido_y_por_abrir(client, superadmin, aporte_activo):
     assert r.status_code == 200, r.text
     r = a.post("/me/requests", json=body)
     assert r.status_code == 400 and r.json()["code"] == "DEADLINE_CLOSED" and "hora de Ecuador" in r.json()["message"]
+    # el formulario lo avisa ya en la vista previa
+    from tests.conftest import REP_NAME, VALID_REP_DNI, VALID_STUDENT_DNI
+    form = {"requestType": "proceso_mejora", "representativeName": REP_NAME, "representativeDni": VALID_REP_DNI,
+            "studentName": "Maria Jose Perez Lopez", "studentDni": VALID_STUDENT_DNI, "course": "5to", "paralelo": "B",
+            "payload": {"subjects": ["Computación"]}}
+    r = a.post("/requests/preview", json=form)
+    assert r.status_code == 400 and r.json()["code"] == "DEADLINE_CLOSED", r.text
     superadmin.put("/superadmin/deadlines", json={"requestType": "proceso_mejora", "periodKey": None,
                                                   "opensAt": fmt(now + timedelta(days=1)), "closesAt": fmt(now + timedelta(days=3))})
     assert a.post("/me/requests", json=body).json()["code"] == "DEADLINE_NOT_OPEN"
@@ -426,7 +433,7 @@ def test_historial_para_admin(client, admin, aporte_activo):
     assert a.get(f"/requests/{rid}/history").status_code == 403
     assert Actor(client).get(f"/requests/{rid}/history").status_code == 401
     admin.get(f"/requests/{rid}")  # solo visualiza
-    admin.patch(f"/requests/{rid}/status", json={"status": "aprobado"})
+    admin.patch(f"/requests/{rid}/status", json={"status": "rechazado", "reason": "Prueba de historial"})
     h = admin.get(f"/requests/{rid}/history").json()
     assert [e["eventType"] for e in h] == ["REQUEST_CREATED", "STATUS_CHANGED"]
 
