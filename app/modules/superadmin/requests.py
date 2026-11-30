@@ -210,6 +210,57 @@ async def _evals(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     return await evaluation_summary(rows)
 
 
+async def _partial_approvals() -> list[dict[str, Any]]:
+    """Procesos de mejora "Aprobado" con alguna materia todavía sin evaluación programada (regla anterior:
+    se aprobaba la solicitud completa al programar la primera materia)."""
+    db = get_database()
+    reqs = await db["requests"].find({"requestType": "proceso_mejora", "status": "aprobado"},
+                                     {"requestNumber": 1, "studentName": 1, "course": 1, "paralelo": 1, "payload.subjects": 1}).to_list(5000)
+    if not reqs:
+        return []
+    done: dict[Any, set[str]] = {}
+    async for t in db["teacher_tracking"].find({"requestId": {"$in": [r["_id"] for r in reqs]},
+                                                "track": {"$in": ["programada", "evaluado", "no_asistio"]}}, {"requestId": 1, "subject": 1}):
+        done.setdefault(t["requestId"], set()).add(t["subject"])
+    out = []
+    for r in reqs:
+        subs = list(dict.fromkeys((r.get("payload") or {}).get("subjects") or []))
+        missing = [x for x in subs if x not in done.get(r["_id"], set())]
+        if missing:
+            out.append({"id": str(r["_id"]), "requestNumber": r.get("requestNumber"), "studentName": r.get("studentName"),
+                        "course": r.get("course"), "paralelo": r.get("paralelo"),
+                        "programadas": [x for x in subs if x not in missing], "pendientes": missing})
+    return out
+
+
+@router.get("/partial-approvals")
+async def partial_approvals(_: AuthUser = Depends(require_superadmin)):
+    return {"rows": await _partial_approvals()}
+
+
+class FixPartialIn(StrictModel):
+    reason: str = Field(min_length=10, max_length=500)
+
+
+@router.post("/partial-approvals/fix")
+async def fix_partial_approvals(body: FixPartialIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    """Devuelve a "En revisión" esas solicitudes (no borra nada; cada una queda en su historial con el motivo).
+    Volverán a "Aprobado" solas cuando se programen todas sus materias."""
+    reason = body.reason.strip()
+    fixed = 0
+    for row in await _partial_approvals():
+        ev = workflow.status_event("STATUS_CORRECTED", "aprobado", "en_revision", actor, client_ip(request),
+                                   f"{reason} (falta programar: {', '.join(row['pendientes'])})")
+        try:
+            await workflow.update_with_event(parse_object_id(row["id"]), {"status": "aprobado"},
+                                             {"status": "en_revision", "lastCorrection": {"by": actor.user_id, "at": utcnow(), "reason": reason}}, ev)
+            fixed += 1
+        except AppError:
+            continue  # cambió mientras tanto: se respeta
+    await audit(actor, request, "PARTIAL_APPROVALS_FIXED", metadata={"corregidas": fixed})
+    return {"corregidas": fixed}
+
+
 @router.get("/{id_}")
 async def detail(id_: str, _: AuthUser = Depends(require_superadmin)):
     # Vista de supervisión: NO dispara la auto-aprobación (esa regla es de la bandeja del ADMIN).

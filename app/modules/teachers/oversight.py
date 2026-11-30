@@ -164,8 +164,13 @@ def _filter(rows: list[dict[str, Any]], estado: str | None) -> list[dict[str, An
 @router.get("")
 async def list_evaluations(estado: str | None = None, course: str | None = None, paralelo: str | None = None,
                            q: str | None = None, subject: str | None = None, teacher: str | None = None,
-                           page: int = 1, pageSize: int = 25, _: AuthUser = Depends(require_admin)):
+                           page: int = 1, pageSize: int = 25, agrupar: bool = False, _: AuthUser = Depends(require_admin)):
     rows = _narrow(await _rows(course, paralelo, q), subject, teacher)
+    if agrupar:
+        # Juntas las del mismo curso, paralelo y materia (orden estable: dentro de cada grupo, las más recientes primero).
+        from app.modules.catalog import COURSES
+        order = {c: i for i, c in enumerate(COURSES)}
+        rows.sort(key=lambda r: (order.get(r.get("course"), 99), r.get("paralelo") or "", _fold(r.get("subject") or "")))
     totals = {k: sum(1 for r in rows if r["estado"] == k) for k in ESTADOS}
     totals["atrasadas"] = sum(1 for r in rows if r["late"])
     totals["total"] = len(rows)

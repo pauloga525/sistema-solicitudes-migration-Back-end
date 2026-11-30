@@ -153,8 +153,11 @@ def test_flujo_docente_completo(client, superadmin, google, aporte_activo, mongo
     t.post("/teacher/items/track", json={"ids": [items[0]["id"]], "track": "programada", "scheduledAt": "2026-12-02T09:30"})
     assert mongo.email_outbox.count_documents({"context.kind": "programada"}) == 1
 
-    # al programar quedó aprobada; el SUPERADMIN la reabre y el estudiante la cancela:
-    # los docentes reciben el aviso y ya no se puede marcar
+    # falta Inglés: sigue en revisión; cuando Ana programa la suya, queda aprobada
+    assert mongo.requests.find_one({"_id": ObjectId(rid)})["status"] == "en_revision"
+    assert ana.post("/teacher/items/track", json={"ids": [ana_items[0]["id"]], "track": "programada",
+                                                  "scheduledAt": "2026-12-03T10:00"}).status_code == 200
+    # el SUPERADMIN la reabre y el estudiante la cancela: los docentes reciben el aviso y ya no se puede marcar
     assert mongo.requests.find_one({"_id": ObjectId(rid)})["status"] == "aprobado"
     r = superadmin.post(f"/superadmin/requests/{rid}/correct-status",
                         json={"expectedStatus": "aprobado", "status": "en_revision", "reason": "Reabrir para la prueba"})
@@ -558,3 +561,61 @@ def test_agregar_docente_y_filtros(client, superadmin, mongo):
     assert len(names({"course": "3ro_Bach"})) == 1
     st = register_student(client)
     assert st.post("/superadmin/teachers", json={"name": "Nuevo Docente", "email": "nd@uets.edu.ec"}).status_code == 403
+
+
+def test_estado_por_materia_y_programacion_en_grupo(client, superadmin, google, aporte_activo, mongo):
+    """Cada materia tiene su estado: la solicitud se aprueba solo cuando todas sus materias están programadas.
+    El docente programa a todo un grupo (curso, paralelo y materia) de una vez, con la misma fecha y nota."""
+    importar(superadmin, exclude=["RUIZ CHACON BYRON GEOVANY"])
+    s1 = register_student(client)
+    s2 = register_student(client, dni="0109876540", name="Pedro Luis Perez Lopez", ip="10.0.0.8")
+    r1 = s1.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": s1.link_id,
+                                      "payload": {"subjects": ["Matemática", "Inglés"]}}).json()["_id"]
+    r2 = s2.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": s2.link_id,
+                                      "payload": {"subjects": ["Inglés"]}})
+    assert r2.status_code == 201, r2.text
+    r2 = r2.json()["_id"]
+    juan = docente(client, "juanpl@uets.edu.ec", "g-juan")
+    ana = docente(client, "anamd@uets.edu.ec", "g-ana")
+    it = juan.get("/teacher/items").json()
+    assert it[0]["subjectStatus"] == "en_revision"
+    assert juan.post("/teacher/items/track", json={"ids": [it[0]["id"]], "track": "programada",
+                                                    "scheduledAt": "2026-12-02T09:30"}).status_code == 200
+    # Matemática programada, Inglés no: la solicitud sigue en revisión
+    assert mongo.requests.find_one({"_id": ObjectId(r1)})["status"] == "en_revision"
+    assert juan.get("/teacher/items").json()[0]["subjectStatus"] == "aprobado"
+    ingles = ana.get("/teacher/items").json()
+    assert len(ingles) == 2 and all(i["subjectStatus"] == "en_revision" for i in ingles)
+    # Ana programa a todo 5to B · Inglés de una vez, con la misma nota
+    r = ana.post("/teacher/items/track", json={"ids": [i["id"] for i in ingles], "track": "programada",
+                                               "scheduledAt": "2026-12-03T10:00", "note": "Laboratorio 2"})
+    assert r.status_code == 200 and all(x["scheduledAt"] == "2026-12-03T10:00" and x["note"] == "Laboratorio 2" for x in r.json())
+    assert mongo.requests.find_one({"_id": ObjectId(r1)})["status"] == "aprobado"
+    assert mongo.requests.find_one({"_id": ObjectId(r2)})["status"] == "aprobado"
+    assert mongo.email_outbox.count_documents({"context.kind": "programada"}) >= 3
+
+
+def test_corregir_aprobadas_antes_de_tiempo(client, superadmin, admin, google, aporte_activo, mongo):
+    """Solicitudes aprobadas con la regla anterior (una materia programada de varias): el SUPERADMIN las revisa y las
+    devuelve a revisión con un motivo; no se borra nada y vuelven a aprobarse al programar todas."""
+    importar(superadmin, exclude=["RUIZ CHACON BYRON GEOVANY"])
+    s1 = register_student(client)
+    rid = s1.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": s1.link_id,
+                                       "payload": {"subjects": ["Matemática", "Inglés"]}}).json()["_id"]
+    juan = docente(client, "juanpl@uets.edu.ec", "g-juan")
+    juan.post("/teacher/items/track", json={"ids": [juan.get("/teacher/items").json()[0]["id"]], "track": "programada",
+                                            "scheduledAt": "2026-12-02T09:30"})
+    mongo.requests.update_one({"_id": ObjectId(rid)}, {"$set": {"status": "aprobado"}})  # como quedó con la regla anterior
+    rows = superadmin.get("/superadmin/requests/partial-approvals").json()["rows"]
+    assert len(rows) == 1 and rows[0]["pendientes"] == ["Inglés"] and rows[0]["programadas"] == ["Matemática"]
+    assert admin.get("/superadmin/requests/partial-approvals").status_code == 403
+    assert superadmin.post("/superadmin/requests/partial-approvals/fix", json={"reason": "corto"}).status_code == 400
+    r = superadmin.post("/superadmin/requests/partial-approvals/fix", json={"reason": "Aprobadas antes de programar todas las materias"})
+    assert r.status_code == 200 and r.json()["corregidas"] == 1
+    assert mongo.requests.find_one({"_id": ObjectId(rid)})["status"] == "en_revision"
+    assert mongo.teacher_tracking.find_one({"requestId": ObjectId(rid), "subject": "Matemática"})["track"] == "programada"  # el seguimiento no se toca
+    assert superadmin.get("/superadmin/requests/partial-approvals").json()["rows"] == []
+    ana = docente(client, "anamd@uets.edu.ec", "g-ana")
+    ana.post("/teacher/items/track", json={"ids": [ana.get("/teacher/items").json()[0]["id"]], "track": "programada",
+                                           "scheduledAt": "2026-12-03T10:00"})
+    assert mongo.requests.find_one({"_id": ObjectId(rid)})["status"] == "aprobado"

@@ -35,6 +35,14 @@ TRACK_LABELS = {"por_atender": "Por atender", "programada": "Evaluación program
                 "no_asistio": "No se presentó"}
 DONE = ("evaluado", "no_asistio")
 CLOSED = ("rechazado", "cancelado")
+
+
+def subject_status(request_status: str | None, track: str | None) -> str:
+    """Estado de UNA materia de la solicitud: cada docente ve el de la suya, no el de las otras materias.
+    En revisión hasta que su docente programa la evaluación; desde ahí, aprobada."""
+    if request_status in CLOSED:
+        return request_status or "rechazado"
+    return "en_revision" if (track or "por_atender") == "por_atender" else "aprobado"
 COURSE_SHORT = {"1ro_Basica": "1ro de Básica", "2do_Basica": "2do de Básica", "3ro_Basica": "3ro de Básica",
                 "4to_Basica": "4to de Básica", "5to": "5to de Básica", "6to": "6to de Básica", "7mo": "7mo de Básica",
                 "8vo": "8vo de Básica", "9no": "9no de Básica", "10mo": "10mo de Básica",
@@ -99,6 +107,7 @@ async def build_items(teacher: dict[str, Any], user_id: ObjectId) -> list[dict[s
             "studentName": r.get("studentName"), "course": r["course"], "paralelo": r["paralelo"],
             "specialty": None, "subject": s, "requestStatus": r.get("status"),
             "submittedAt": r.get("createdAt"), "track": t.get("track", "por_atender"),
+            "subjectStatus": subject_status(r.get("status"), t.get("track")),
             "scheduledAt": to_local(t.get("scheduledAt")) if t.get("scheduledAt") else None, "note": t.get("note"),
             "isNew": (r["_id"], s) in unread,
         })
@@ -233,15 +242,22 @@ async def update_tracking(teacher: dict[str, Any], user: AuthUser, ids: list[str
 
 
 async def approve_on_schedule(request_id: ObjectId, user: AuthUser, subject: str) -> None:
-    """Al programar la evaluación, una solicitud pendiente o en revisión pasa sola a "Aprobado" (pedido de la
-    institución). Queda en el historial a nombre del docente. Si ya cambió de estado, no hace nada."""
+    """La solicitud completa pasa sola a "Aprobado" cuando TODAS sus materias tienen la evaluación programada
+    (cada docente programa la suya). Mientras falte alguna, sigue "En revisión"; el estado de cada materia se ve
+    por separado. Queda en el historial a nombre del docente que programó la última. Si ya cambió de estado, no hace nada."""
     from app.modules.requests import workflow
     try:
-        req = await db()["requests"].find_one({"_id": request_id}, {"status": 1})
+        req = await db()["requests"].find_one({"_id": request_id}, {"status": 1, "payload.subjects": 1})
         if not req or req.get("status") not in ("pendiente", "en_revision"):
             return
-        ev = workflow.status_event("AUTO_APPROVED_ON_SCHEDULE", req["status"], "aprobado", user, None,
-                                   f"El docente programó la evaluación de {subject}.")
+        subjects = list(dict.fromkeys((req.get("payload") or {}).get("subjects") or []))
+        done = {t["subject"] async for t in db()["teacher_tracking"].find(
+            {"requestId": request_id, "subject": {"$in": subjects}, "track": {"$in": ["programada", *DONE]}}, {"subject": 1})}
+        if not subjects or any(x not in done for x in subjects):
+            return
+        msg = (f"El docente programó la evaluación de {subject}." if len(subjects) == 1
+               else f"Se programaron las evaluaciones de todas las materias (la última: {subject}).")
+        ev = workflow.status_event("AUTO_APPROVED_ON_SCHEDULE", req["status"], "aprobado", user, None, msg)
         await workflow.update_with_event(request_id, {"status": req["status"]}, {"status": "aprobado"}, ev)
     except AppError:
         pass  # otro cambio la tocó al mismo tiempo: se respeta ese estado

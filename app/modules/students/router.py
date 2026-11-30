@@ -164,8 +164,9 @@ def _match_representative(found: dict, body: ConfirmIn) -> dict | None:
 async def confirm_profile(body: ConfirmIn, request: Request, user: AuthUser = Depends(require_student)):
     """El estudiante confirma los datos de la base institucional y elige curso, paralelo (y especialidad)."""
     from app.modules.students import roster as rs
-    if await st.get_profile(user.oid):
-        raise AppError(409, "Tus datos ya están registrados.", code="PROFILE_EXISTS")
+    existing = await st.get_profile(user.oid)
+    if existing and not existing.get("fromRoster"):
+        raise AppError(409, "Tus datos ya están registrados. Recarga la página para verlos.", code="PROFILE_EXISTS")
     found = await rs.find_for_email(user.email)
     if not found:
         raise AppError(404, "No encontramos tus datos en la base de la institución. Comunícate con secretaría.",
@@ -184,11 +185,16 @@ async def confirm_profile(body: ConfirmIn, request: Request, user: AuthUser = De
         await _audit(user, request, "ROSTER_REP_MISMATCH", {"code": exc.code})
         raise
     s = found["student"]
-    await st.save_profile(user.oid, {"firstNames": s["firstNames"], "lastNames": s["lastNames"], "names": s["names"],
-                                     "cedula": s["cedula"], "docType": s["docType"], "course": body.course,
-                                     "paralelo": body.paralelo, "specialty": spec})
-    await get_database()["student_profiles"].update_one({"userId": user.oid}, {"$set": {"fromRoster": True}})
-    if rep_match and rep_match["cedula"] != s["cedula"]:
+    if not existing:
+        await st.save_profile(user.oid, {"firstNames": s["firstNames"], "lastNames": s["lastNames"], "names": s["names"],
+                                         "cedula": s["cedula"], "docType": s["docType"], "course": body.course,
+                                         "paralelo": body.paralelo, "specialty": spec})
+        await get_database()["student_profiles"].update_one({"userId": user.oid}, {"$set": {"fromRoster": True}})
+    # Reintento (doble clic, red lenta) o confirmación que quedó a medias: no se repite el perfil ni el vínculo.
+    # El representante puede tener varios hijos: se reutiliza su registro y solo se crea el vínculo con este estudiante.
+    already_linked = await get_database()["student_representatives"].find_one(
+        {"studentUserId": user.oid, "active": True, "isPrimary": True}, {"_id": 1})
+    if rep_match and rep_match["cedula"] != s["cedula"] and not already_linked:
         # Solo se vincula el representante legal que el estudiante escribió y se verificó: es quien autoriza.
         data = {k: rep_match.get(k) for k in ("names", "firstNames", "lastNames", "cedula", "docType")}
         data.update({"phone": body.repPhone and re.sub(r"\D", "", body.repPhone), "email": (body.repEmail or "").strip().lower()})
@@ -196,7 +202,8 @@ async def confirm_profile(body: ConfirmIn, request: Request, user: AuthUser = De
         await st.link(user.oid, rep["_id"], rep_match["relationship"], True, user.user_id)
     done = await st.refresh_completion(user.oid)
     await _relock_rep(user)
-    await _audit(user, request, "PROFILE_CONFIRMED_FROM_ROSTER")
+    if not existing:
+        await _audit(user, request, "PROFILE_CONFIRMED_FROM_ROSTER")
     prof = await st.get_profile(user.oid)
     return to_json({"profile": st.profile_out(prof), "representatives": await st.links_of(user.oid), "completed": done,
                     "locks": await _locks(user)})

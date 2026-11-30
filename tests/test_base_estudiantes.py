@@ -102,7 +102,8 @@ def test_importar_y_confirmar(client, superadmin, aporte_activo, mongo):
     assert r.json()["completed"] is True and r.json()["profile"]["cedula"] == "0109876540"
     links = r.json()["representatives"]
     assert len(links) == 1 and links[0]["isPrimary"] and links[0]["relationship"] == "Madre"  # solo la representante legal
-    assert a.post("/me/profile/confirm", json={**base, **madre}).status_code == 409
+    r = a.post("/me/profile/confirm", json={**base, **madre, "course": "5to", "paralelo": "B"})  # reintento: no duplica ni cambia
+    assert r.status_code == 200 and len(r.json()["representatives"]) == 1 and r.json()["profile"]["course"] == "7mo"
     rid = next(x for x in links if x["isPrimary"])["linkId"]
     r = a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": rid,
                                      "payload": {"subjects": ["Matemática"]}})
