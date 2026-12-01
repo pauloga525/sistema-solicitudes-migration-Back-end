@@ -102,3 +102,28 @@ def test_telefono_distinto_aceptado(client, superadmin, aporte_activo, mongo):
     assert r.json()["representatives"][0]["phone"] == "0999999999"
     ev = mongo.user_events.find_one({"eventType": "PROFILE_CONFIRMED_FROM_ROSTER"})
     assert ev["metadata"] == {"repPhoneDifferent": True}
+
+
+def test_no_se_filtran_los_datos_del_representante(client, superadmin, aporte_activo, mongo):
+    """Ni la ficha ni los errores al confirmar muestran los datos registrados del representante (solo se comparan en el servidor)."""
+    madre = ("ROSA", "RUIZ", "PAZ", "CI", "0102030400", "0984111222/", "rosa.secreta@gmail.com", "SI")
+    padre = ("PEDRO", "MORA", "LUNA", "CI", "0111222337", "0977000111/", "pedro.secreto@gmail.com", "NO")
+    rows = [row("hijo.siete.est@uets.edu.ec", "LUIS", "MORA", "RUIZ", "EDUCACIÓN GENERAL BÁSICA Básica Media 5 B ", "CI", "0105566772",
+                padre=padre, madre=madre)]
+    assert superadmin.post("/superadmin/roster/import", files={"archivo": ("b.xlsx", xlsx(rows))}).status_code == 200
+    a = Actor(client, "10.0.9.1")
+    a.post("/auth/register", json={"email": "hijo.siete.est@uets.edu.ec", "password": "clave-estudiante-1", "confirmPassword": "clave-estudiante-1"})
+    secretos = ("0102030400", "0984111222", "rosa.secreta", "0111222337", "0977000111", "pedro.secreto", "Rosa", "Pedro")
+    textos = [a.get("/me/profile").text]
+    base = {"course": "5to", "paralelo": "B"}
+    for b in ({"repCedula": "0111222337", "repEmail": "x@gmail.com", "repPhone": "0990000000"},   # datos del otro padre
+              {"repCedula": "0109876540", "repEmail": "x@gmail.com", "repPhone": "0990000000"},   # documento equivocado
+              {"repCedula": "0102030400", "repEmail": "x@gmail.com", "repPhone": "0990000000"},   # correo equivocado
+              {"repCedula": "0102030400", "repEmail": "rosa.secreta@gmail.com", "repPhone": "0990000000"}):  # teléfono distinto
+        textos.append(a.post("/me/profile/confirm", json={**base, **b}).text)
+    for t in textos:
+        for x in secretos:
+            # el estudiante puede ver lo que él mismo escribió, pero nunca lo registrado que no escribió
+            if x not in ("0102030400", "rosa.secreta", "0111222337"):
+                assert x not in t, (x, t)
+    assert "0984111222" not in "".join(textos)

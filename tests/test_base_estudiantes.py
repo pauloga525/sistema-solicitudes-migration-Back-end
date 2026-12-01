@@ -149,3 +149,97 @@ def test_cedula_oficial_que_no_pasa_verificacion_puede_solicitar(client, superad
     r = a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": link,
                                      "payload": {"subjects": ["Inglés"]}})
     assert r.status_code == 201, r.text
+
+
+def test_estado_en_la_base_y_vinculo_de_cuentas(client, superadmin, admin, aporte_activo, mongo):
+    """Cada estudiante de la base queda asociado a su cuenta con un estado: no ha ingresado → ingresó → registrado."""
+    from tests.conftest import register_student
+    antes = register_student(client)  # cuenta creada antes de importar el Excel (registro manual, datos completos)
+    rows = [row(antes.user["email"], "MARIA", "PEREZ", "LOPEZ", "EDUCACIÓN GENERAL BÁSICA Básica Media 5 B ", "CI", "0105566772",
+                madre=("ROSA", "RUIZ", "PAZ", "CI", "0102030400", "0991112223", "rosa@gmail.com", "SI")),
+            row("nuevo.uno.est@uets.edu.ec", "LUIS", "MORA", "RUIZ", "EDUCACIÓN GENERAL BÁSICA Básica Media 6 A ", "CI", "0109876540",
+                madre=("ROSA", "RUIZ", "PAZ", "CI", "0102030400", "0991112223", "rosa@gmail.com", "SI")),
+            row("nunca.entra.est@uets.edu.ec", "ANA", "VERA", "SOLIS", "BACHILLERATO Ciencias 1 BGUC F1 ", "CI", "0912345675")]
+    r = superadmin.post("/superadmin/roster/import", files={"archivo": ("b.xlsx", xlsx(rows))})
+    assert r.status_code == 200 and r.json()["result"]["cuentasVinculadas"] == 1 and r.json()["result"]["registrados"] == 1
+    st = superadmin.get("/superadmin/roster").json()
+    assert st["estados"] == {"ingreso": 0, "registrado": 1, "sin_ingreso": 2} and st["cuentasFuera"] == 0
+    # el estudiante nuevo entra: queda "ingresó"; al confirmar sus datos, "registrado"
+    a = Actor(client, "10.0.7.1")
+    a.post("/auth/register", json={"email": "nuevo.uno.est@uets.edu.ec", "password": "clave-estudiante-1", "confirmPassword": "clave-estudiante-1"})
+    assert superadmin.get("/superadmin/roster").json()["estados"]["ingreso"] == 1
+    r = a.post("/me/profile/confirm", json={"course": "6to", "paralelo": "A", "repCedula": "0102030400",
+                                            "repEmail": "rosa@gmail.com", "repPhone": "0991112223"})
+    assert r.status_code == 200, r.text
+    assert superadmin.get("/superadmin/roster").json()["estados"] == {"ingreso": 0, "registrado": 2, "sin_ingreso": 1}
+    # lista con estado y cuenta, búsqueda por nombre y por cédula; solo SUPERADMIN
+    lst = superadmin.get("/superadmin/roster/students").json()
+    assert lst["total"] == 3
+    luis = next(x for x in lst["rows"] if x["email"] == "nuevo.uno.est@uets.edu.ec")
+    assert luis["estado"] == "registrado"
+    assert luis["userId"] == str(mongo.users.find_one({"email": "nuevo.uno.est@uets.edu.ec"})["_id"])
+    assert luis["course"] == "6to" and luis["paralelo"] == "A"
+    assert superadmin.get("/superadmin/roster/students", params={"q": "vera"}).json()["rows"][0]["estado"] == "sin_ingreso"
+    assert superadmin.get("/superadmin/roster/students", params={"q": "0912345675"}).json()["total"] == 1
+    assert superadmin.get("/superadmin/roster/students", params={"estado": "sin_ingreso"}).json()["total"] == 1
+    assert admin.get("/superadmin/roster/students").status_code == 403
+    # una cuenta que no está en la base se cuenta aparte; vincular de nuevo no cambia nada ni crea cuentas
+    # cuenta con otro correo pero la cédula de Ana (registro manual habilitado por el SUPERADMIN)
+    o = Actor(client, "10.0.7.2")
+    uid = o.post("/auth/register", json={"email": "ana.otra.est@uets.edu.ec", "password": "clave-estudiante-1",
+                                         "confirmPassword": "clave-estudiante-1"}).json()["user"]["id"]
+    assert superadmin.get("/superadmin/roster").json()["cuentasFuera"] == 1
+    assert superadmin.post(f"/superadmin/students/{uid}/manual-profile", json={"enabled": True}).status_code == 200
+    assert o.put("/me/profile", json={"firstNames": "Ana", "lastNames": "Vera Solis", "cedula": "0912345675",
+                                      "course": "1ro_Bach", "paralelo": "F1", "specialty": "Ciencias"}).status_code == 200
+    assert o.post("/me/representatives", json={"firstNames": "Rosa", "lastNames": "Ruiz Paz", "cedula": "0102030400", "phone": "0991112223",
+                                               "email": "rosa@gmail.com", "relationship": "Madre", "isPrimary": True}).status_code == 201
+    users_before = mongo.users.count_documents({})
+    r = superadmin.post("/superadmin/roster/link")
+    assert r.status_code == 200 and mongo.users.count_documents({}) == users_before
+    st = superadmin.get("/superadmin/roster").json()
+    assert st["estados"]["registrado"] == 3  # Ana quedó asociada por su cédula
+
+
+def test_superadmin_registra_estudiante_a_mano(client, superadmin, admin, aporte_activo, mongo, monkeypatch):
+    """El SUPERADMIN registra al estudiante con su representante; al ingresar con Google ya puede enviar solicitudes."""
+    from dataclasses import replace
+
+    from app.core import config
+    from app.modules.auth import router as auth_router
+    from tests.test_google import CLIENT, KEY, token
+    body = {"email": "Nuevo.Manual.est@uets.edu.ec", "firstNames": "Carlos", "lastNames": "Mena", "docType": "cedula",
+            "cedula": "0107056539", "course": "1ro_Bach", "paralelo": "F1", "specialty": "Ciencias",
+            "representative": {"firstNames": "Lucia", "lastNames": "Mena Paz", "docType": "cedula", "cedula": "0102030400",
+                               "phone": "0991112223", "email": "lucia@gmail.com", "relationship": "Madre"}}
+    assert admin.post("/superadmin/students", json=body).status_code == 403
+    assert superadmin.post("/superadmin/students", json={**body, "email": "x@gmail.com"}).status_code == 400
+    assert superadmin.post("/superadmin/students", json={**body, "paralelo": "A"}).status_code == 400
+    r = superadmin.post("/superadmin/students", json=body)  # cédula oficial que no pasa el verificador: se acepta
+    assert r.status_code == 201 and r.json()["created"] and r.json()["completed"], r.text
+    sid = r.json()["id"]
+    assert superadmin.post("/superadmin/students", json=body).status_code == 409  # ya tiene datos
+    assert mongo.user_events.find_one({"eventType": "STUDENT_CREATED_BY_SA"})
+    # ingresa con Google: va directo a su panel, con datos completos, y envía la solicitud
+    s = replace(config.get_settings(), google_client_id=CLIENT)
+    monkeypatch.setattr(auth_router, "get_settings", lambda: s)
+    client.app.state.google_key_resolver = lambda _t: KEY.public_key()
+    try:
+        st = Actor(client, "10.0.8.1")
+        r = st.post("/auth/google", json={"credential": token(email="nuevo.manual.est@uets.edu.ec", sub="g-nuevo")})
+        assert r.status_code == 200, r.text
+        assert r.json()["user"]["id"] == sid and r.json()["redirectTo"] == "/estudiante"
+    finally:
+        del client.app.state.google_key_resolver
+    me = st.get("/me/profile").json()
+    assert me["profile"]["completed"] and me["representatives"][0]["isPrimary"]
+    r = st.post("/requests/preview", json={"requestType": "proceso_mejora", "representativeName": "Lucia Mena Paz",
+                                           "representativeDni": "0102030400", "studentName": "Carlos Mena", "studentDni": "0107056539",
+                                           "course": "1ro_Bach", "paralelo": "F1", "payload": {"subjects": ["Matemática"]}})
+    assert r.status_code == 201, r.text
+    # cuenta que entró sin datos: el SUPERADMIN se los completa
+    o = Actor(client, "10.0.8.2")
+    o.post("/auth/register", json={"email": "sin.datos.est@uets.edu.ec", "password": "clave-estudiante-1", "confirmPassword": "clave-estudiante-1"})
+    r = superadmin.post("/superadmin/students", json={**body, "email": "sin.datos.est@uets.edu.ec", "cedula": "0109876540"})
+    assert r.status_code == 201 and not r.json()["created"] and r.json()["completed"]
+    assert len(mongo.representatives.distinct("_id")) == 1  # la misma madre: un solo registro, dos hijos

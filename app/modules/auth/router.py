@@ -62,6 +62,17 @@ def _start_session(response: Response, request: Request, user: dict) -> None:
     ensure_csrf(request, response)
 
 
+async def _roster_sync(user: dict) -> None:
+    """El estudiante entró: su fila de la base de estudiantes queda asociada a la cuenta (estado "ingresó" o "registrado")."""
+    if user.get("role") != "STUDENT":
+        return
+    try:
+        from app.modules.students.roster import sync_user
+        await sync_user(user["_id"], user.get("email"))
+    except Exception:  # noqa: BLE001 — nunca impide el ingreso
+        log.exception("No se pudo asociar la cuenta con la base de estudiantes")
+
+
 def validate_new_password(new: str, confirm: str, email: str | None = None, cedula: str | None = None) -> None:
     if len(new) < MIN_PASSWORD:
         raise BadRequest(f"La contraseña debe tener al menos {MIN_PASSWORD} caracteres")
@@ -129,6 +140,7 @@ async def login(request: Request, response: Response, body=Depends(json_body)):
 
     await users.set_fields(user["_id"], {"lastLoginAt": utcnow()})
     await log_user_event("LOGIN_SUCCESS", **base)
+    await _roster_sync(user)
     _start_session(response, request, user)
     out = user_out(user)
     redirect = "/cambiar-contrasena" if user.get("forcePasswordChange") else out["home"]
@@ -194,6 +206,7 @@ async def google_login(body: GoogleLoginIn, request: Request, response: Response
     if created:
         await log_user_event("STUDENT_REGISTERED", metadata={"method": "google"}, **base)
     await log_user_event("LOGIN_SUCCESS", metadata={"method": "google"}, **base)
+    await _roster_sync(user)
     _start_session(response, request, user)
     out = user_out(user)
     if user["role"] == "STUDENT":
@@ -243,6 +256,7 @@ async def register(body: RegisterIn, request: Request, response: Response):
     except DuplicateKeyError as exc:
         raise Conflict("Ya existe una cuenta con ese correo. Inicia sesión o pide ayuda a la institución.") from exc
     await log_user_event("STUDENT_REGISTERED", actor_id=str(user["_id"]), actor_email=email, actor_role="STUDENT", actor_ip=ip)
+    await _roster_sync(user)
     _start_session(response, request, user)
     response.status_code = 201
     return {"user": {**user_out(user), "profileCompleted": False}, "redirectTo": "/estudiante/perfil"}

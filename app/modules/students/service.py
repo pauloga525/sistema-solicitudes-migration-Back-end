@@ -113,6 +113,14 @@ async def refresh_completion(user_id: ObjectId) -> bool:
     done = bool(prof and prof.get("namesEnc") and prof.get("cedulaHash") and primary)
     if prof:
         await db()["student_profiles"].update_one({"_id": prof["_id"]}, {"$set": {"completed": done}})
+    # Estado en la base de estudiantes (registrado cuando sus datos están completos).
+    try:
+        from app.modules.students.roster import sync_user
+        u = await db()["users"].find_one({"_id": user_id}, {"email": 1})
+        await sync_user(user_id, (u or {}).get("email"))
+    except Exception:  # noqa: BLE001 — el estado de la base nunca impide guardar los datos
+        import logging
+        logging.getLogger("app.students").exception("No se pudo actualizar el estado en la base de estudiantes")
     return done
 
 

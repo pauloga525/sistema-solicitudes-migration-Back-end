@@ -93,6 +93,96 @@ async def _sensitive(actor: AuthUser, request: Request, what: str, target_id: st
 
 
 # ── estudiantes ───────────────────────────────────────────────────────────────
+class NewRepIn(StrictModel):
+    firstNames: str = Field(min_length=2, max_length=60)
+    lastNames: str = Field(min_length=1, max_length=60)
+    docType: Literal["cedula", "pasaporte"] = "cedula"
+    cedula: str = Field(min_length=5, max_length=24)
+    phone: str = Field(pattern=r"^\+?\d[\d ]{6,19}$")
+    email: str = Field(min_length=5, max_length=254)
+    relationship: str = Field(min_length=3, max_length=40)
+
+
+class NewStudentIn(StrictModel):
+    email: str = Field(min_length=5, max_length=254)
+    firstNames: str = Field(min_length=2, max_length=60)
+    lastNames: str = Field(min_length=1, max_length=60)
+    docType: Literal["cedula", "pasaporte"] = "cedula"
+    cedula: str = Field(min_length=5, max_length=24)
+    course: str = Field(min_length=2, max_length=20)
+    paralelo: str = Field(min_length=1, max_length=4)
+    specialty: str | None = Field(None, max_length=80)
+    representative: NewRepIn
+
+
+def _official_doc(num: str, doc_type: str, who: str) -> str:
+    """Documento escrito por el SUPERADMIN: cédula de 10 dígitos (sin exigir el dígito verificador: algunas oficiales no
+    lo cumplen) o pasaporte."""
+    n = re.sub(r"\s+", "", num).upper()
+    if doc_type == "cedula":
+        if not re.fullmatch(r"\d{10}", n):
+            raise BadRequest(f"La cédula {who} debe tener 10 dígitos")
+        return n
+    return st.assert_identity(n, "pasaporte", f" {who}")
+
+
+@router.post("/students", status_code=201)
+async def create_student(body: NewStudentIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    """Registra a mano un estudiante con su representante. Al ingresar con su correo institucional (Google) ya tiene
+    todo listo para enviar solicitudes. Si ya existe una cuenta de estudiante sin datos con ese correo, se le completan."""
+    from app.core.config import get_settings
+    from app.core.exceptions import Conflict
+    from app.modules.catalog import BACH_COURSES, COURSES, paralelos_for
+    from app.modules.students.router import _rep_email
+    from app.modules.users import repository as users
+    db = get_database()
+    email = body.email.strip().lower()
+    domain = get_settings().institutional_email_domain
+    if not re.fullmatch(r"[a-z0-9._%+-]+@" + re.escape(domain), email):
+        raise BadRequest(f"El correo debe ser institucional (@{domain})")
+    first, last, names = _sa_name(body.firstNames, body.lastNames, "del estudiante")
+    num = _official_doc(body.cedula, body.docType, "del estudiante")
+    if body.course not in COURSES:
+        raise BadRequest("Curso no válido")
+    spec = body.specialty if body.course in BACH_COURSES else None
+    if body.course in BACH_COURSES and not spec:
+        raise BadRequest("Elige la especialidad")
+    if body.paralelo not in paralelos_for(body.course, spec):
+        raise BadRequest("El paralelo no corresponde al curso" + (" y la especialidad" if spec else ""))
+    rb = body.representative
+    rfirst, rlast, rnames = _sa_name(rb.firstNames, rb.lastNames, "del representante")
+    rnum = _official_doc(rb.cedula, rb.docType, "del representante")
+    if rnum == num:
+        raise BadRequest("El documento del representante no puede ser el del estudiante")
+    rep_email = _rep_email(rb.email)
+    if rb.relationship not in st.RELATIONSHIPS:
+        raise BadRequest("Parentesco no válido")
+    # Todo validado antes de escribir. Cuenta: nueva, o una de estudiante que entró pero no tiene datos.
+    u = await users.find_by_login(email)
+    if u and u.get("role") != "STUDENT":
+        raise Conflict("Ese correo pertenece a una cuenta del personal, no de estudiante.")
+    if u and await st.get_profile(u["_id"]):
+        raise Conflict("Ese estudiante ya tiene sus datos registrados: ábrelo y usa «Editar».")
+    if await db["student_profiles"].find_one({"cedulaHash": hash_field(num)}, {"_id": 1}):
+        raise Conflict("Esa cédula ya pertenece a otro estudiante.")
+    created = u is None
+    if created:
+        u = await users.insert({"role": "STUDENT", "email": email, "username": None, "name": names, "passwordHash": None,
+                                "createdBy": actor.user_id, "createdBySuperadmin": True})
+    sid = u["_id"]
+    await st.save_profile(sid, {"firstNames": first, "lastNames": last, "names": names, "cedula": num, "docType": body.docType,
+                                "course": body.course, "paralelo": body.paralelo, "specialty": spec})
+    await db["student_profiles"].update_one({"userId": sid}, {"$set": {"createdBySuperadmin": {"at": utcnow(), "by": actor.user_id}}})
+    rep, _ = await st.upsert_representative({"firstNames": rfirst, "lastNames": rlast, "names": rnames, "cedula": rnum,
+                                             "docType": rb.docType, "phone": re.sub(r"[^\d+]", "", rb.phone), "email": rep_email}, None)
+    await st.link(sid, rep["_id"], rb.relationship, True, actor.user_id)
+    await db["student_profiles"].update_one({"userId": sid}, {"$set": {"repLocked": True}})
+    done = await st.refresh_completion(sid)
+    await audit(actor, request, "STUDENT_CREATED_BY_SA", target={"_id": sid, "email": email, "role": "STUDENT"},
+                metadata={"cuentaNueva": created, "completo": done})
+    return {"id": str(sid), "created": created, "completed": done}
+
+
 @router.get("/students")
 async def list_students(request: Request, q: str | None = None, course: str | None = None, paralelo: str | None = None,
                         padron: str | None = None, profile: str | None = None, status: str | None = None,

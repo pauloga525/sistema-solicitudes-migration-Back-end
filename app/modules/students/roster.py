@@ -206,7 +206,9 @@ def parse_roster(content: bytes) -> dict[str, Any]:
             x["isPrimary"] = x is primary
         records.append({"email": email, "student": {"firstNames": first, "lastNames": last, "names": f"{first} {last}".strip(),
                                                      "docType": doc[0], "cedula": doc[1]},
-                        "representatives": reps})
+                        "representatives": reps,
+                        # Curso del Excel, solo de referencia (el estudiante elige el suyo al confirmar).
+                        "ref": {"course": course[0], "paralelo": course[1], "specialty": course[2]} if course else None})
     return {"records": records, "summary": {"filas_validas": len(records), **problems,
                                             "pasaportes": sum(1 for x in records if x["student"]["docType"] == "pasaporte")}}
 
@@ -225,15 +227,64 @@ async def save_roster(records: list[dict[str, Any]], actor_id: str) -> dict[str,
             {"$set": {"emailHash": eh, "docHash": hash_field(x["student"]["cedula"]),
                       "dataEnc": enc(json.dumps(x, ensure_ascii=False)),
                       "active": True, "importId": import_id, "updatedAt": now},
-             "$setOnInsert": {"createdAt": now}}, upsert=True)
+             "$setOnInsert": {"createdAt": now, "status": "sin_ingreso", "userId": None}}, upsert=True)
         if res.upserted_id:
             created += 1
         else:
             updated += 1
     gone = await col.update_many({"importId": {"$ne": import_id}, "active": True}, {"$set": {"active": False, "updatedAt": now}})
-    await db()["roster_imports"].insert_one({"importId": import_id, "createdAt": now, "createdBy": actor_id,
-                                             "summary": {"nuevos": created, "actualizados": updated, "inactivados": gone.modified_count}})
-    return {"nuevos": created, "actualizados": updated, "inactivados": gone.modified_count}
+    linked = await link_accounts()
+    summary = {"nuevos": created, "actualizados": updated, "inactivados": gone.modified_count, **linked}
+    await db()["roster_imports"].insert_one({"importId": import_id, "createdAt": now, "createdBy": actor_id, "summary": summary})
+    return summary
+
+
+# ── vínculo con las cuentas y estado de cada estudiante de la base ───────────
+# sin_ingreso: aún no entra al sistema · ingreso: ya entró pero no confirma sus datos · registrado: datos confirmados.
+STATUS_LABELS = {"sin_ingreso": "No ha ingresado", "ingreso": "Ingresó, sin confirmar datos", "registrado": "Registrado"}
+
+
+async def _status_for(user_id: Any) -> str:
+    prof = await db()["student_profiles"].find_one({"userId": user_id}, {"completed": 1})
+    return "registrado" if prof and prof.get("completed") else "ingreso"
+
+
+async def sync_user(user_id: Any, email: str | None) -> str | None:
+    """Asocia la cuenta del estudiante con su fila de la base (por correo o, si no, por cédula) y actualiza su estado.
+    Se llama al ingresar, al registrarse y cada vez que cambian sus datos. No toca la cuenta ni sus solicitudes."""
+    col = db()["student_roster"]
+    row = await col.find_one({"emailHash": email_hash(email), "active": True}, {"_id": 1, "status": 1, "userId": 1}) if email else None
+    if not row:
+        prof = await db()["student_profiles"].find_one({"userId": user_id}, {"cedulaHash": 1})
+        if prof and prof.get("cedulaHash"):
+            row = await col.find_one({"docHash": prof["cedulaHash"], "active": True, "userId": {"$in": [None, user_id]}},
+                                     {"_id": 1, "status": 1, "userId": 1})
+    if not row:
+        return None
+    if row.get("userId") not in (None, user_id):
+        return row.get("status")  # ya está asociada a otra cuenta: no se cambia (lo revisa el SUPERADMIN)
+    status = await _status_for(user_id)
+    now = utcnow()
+    upd: dict[str, Any] = {"userId": user_id, "status": status, "statusAt": now}
+    if row.get("userId") is None:
+        upd["linkedAt"] = now
+    if status == "registrado" and row.get("status") != "registrado":
+        upd["registeredAt"] = now
+    await col.update_one({"_id": row["_id"]}, {"$set": upd})
+    return status
+
+
+async def link_accounts() -> dict[str, int]:
+    """Asocia todas las cuentas de estudiante que ya existen con la base (las creadas antes de importar el Excel)."""
+    # Filas importadas antes de que existiera el estado: empiezan como "no ha ingresado".
+    await db()["student_roster"].update_many({"status": {"$exists": False}}, {"$set": {"status": "sin_ingreso", "userId": None}})
+    linked = registered = 0
+    async for u in db()["users"].find({"role": "STUDENT"}, {"email": 1}):
+        st = await sync_user(u["_id"], u.get("email"))
+        if st:
+            linked += 1
+            registered += st == "registrado"
+    return {"cuentasVinculadas": linked, "registrados": registered}
 
 
 async def find_for_email(email: str | None) -> dict[str, Any] | None:
