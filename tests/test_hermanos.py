@@ -78,7 +78,27 @@ def test_confirmar_sin_telefono(client, superadmin, aporte_activo, mongo):
     a = Actor(client, "10.0.4.1")
     a.post("/auth/register", json={"email": "hijo.cinco.est@uets.edu.ec", "password": "clave-estudiante-1", "confirmPassword": "clave-estudiante-1"})
     body = {"course": "5to", "paralelo": "B", "repCedula": "0102030400", "repEmail": "rosa@gmail.com"}
-    # el teléfono no se pide ni se compara: basta documento y correo; se guarda el número registrado en la institución
-    r = a.post("/me/profile/confirm", json=body)
+    # sin teléfono no se puede; con otro número se avisa, y si el estudiante acepta, continúa con ese número
+    assert a.post("/me/profile/confirm", json=body).status_code == 400
+    r = a.post("/me/profile/confirm", json={**body, "repPhone": "0999999999"})
+    assert r.status_code == 409 and r.json()["code"] == "REP_PHONE_DIFFERENT"
+    assert "no corresponde con el registrado en la institución" in r.json()["message"]
+    assert mongo.student_profiles.count_documents({}) == 0  # el aviso no guarda nada
+    r = a.post("/me/profile/confirm", json={**body, "repPhone": "+1 917 325 0000"})  # cualquiera de los registrados
     assert r.status_code == 200, r.text
-    assert r.json()["representatives"][0]["phone"] == "0984111222"
+    assert r.json()["representatives"][0]["phone"] == "+19173250000"
+
+
+def test_telefono_distinto_aceptado(client, superadmin, aporte_activo, mongo):
+    madre = ("ROSA", "RUIZ", "PAZ", "CI", "0102030400", "0984111222/", "rosa@gmail.com", "SI")
+    rows = [row("hijo.seis.est@uets.edu.ec", "LUIS", "MORA", "RUIZ", "EDUCACIÓN GENERAL BÁSICA Básica Media 5 B ", "CI", "0105566772", madre=madre)]
+    assert superadmin.post("/superadmin/roster/import", files={"archivo": ("b.xlsx", xlsx(rows))}).status_code == 200
+    a = Actor(client, "10.0.5.1")
+    a.post("/auth/register", json={"email": "hijo.seis.est@uets.edu.ec", "password": "clave-estudiante-1", "confirmPassword": "clave-estudiante-1"})
+    body = {"course": "5to", "paralelo": "B", "repCedula": "0102030400", "repEmail": "rosa@gmail.com", "repPhone": "0999999999"}
+    assert a.post("/me/profile/confirm", json=body).status_code == 409
+    r = a.post("/me/profile/confirm", json={**body, "repPhoneAck": True})
+    assert r.status_code == 200, r.text
+    assert r.json()["representatives"][0]["phone"] == "0999999999"
+    ev = mongo.user_events.find_one({"eventType": "PROFILE_CONFIRMED_FROM_ROSTER"})
+    assert ev["metadata"] == {"repPhoneDifferent": True}

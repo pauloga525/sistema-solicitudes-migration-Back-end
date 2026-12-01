@@ -211,7 +211,9 @@ def test_formulario_original_exige_identidad_del_perfil(client, aporte_activo):
 
 
 def test_limite_concurrente_atomico(client, superadmin, aporte_activo, mongo):
-    assert superadmin.put("/superadmin/limits", json={"requestType": "proceso_mejora", "scope": "aporte", "maxRequests": 1}).status_code == 200
+    q = {"escuela": {"materias": 4, "solicitudes": 1}, "colegio": {"materias": 4, "solicitudes": 4},
+         "bachillerato": {"materias": 6, "solicitudes": 6}}
+    assert superadmin.put("/superadmin/quotas", json=q).status_code == 200
     a = register_student(client)
     subjects = [["Matemática"], ["Inglés"], ["Computación"], ["Enseñanza Religiosa Escolar"], ["Ciencias Naturales"], ["Estudios Sociales"], ["Educación Física"]]
 
@@ -569,3 +571,81 @@ def test_eliminar_protecciones(client, superadmin, mongo):
     r = superadmin.post(f"/superadmin/users/{aid}/delete", json={"reason": "salida de la institución", "confirm": "admin2@uets.edu.ec"})
     assert r.status_code == 200
     assert mongo.requests.find_one({"requestNumber": "PM-X"})["assignedTo"] is None
+
+
+def test_cupo_por_nivel(client, superadmin, admin, aporte_activo, mongo):
+    """El SUPERADMIN fija materias y solicitudes por aporte para Escuela, Colegio y Bachillerato."""
+    g = {x["key"]: x for x in superadmin.get("/superadmin/quotas").json()["groups"]}
+    assert (g["escuela"]["materias"], g["colegio"]["materias"], g["bachillerato"]["materias"]) == (4, 4, 6)  # como el original
+    assert admin.get("/superadmin/quotas").status_code == 403
+    bad = {"escuela": {"materias": 4, "solicitudes": 5}, "colegio": {"materias": 4, "solicitudes": 4},
+           "bachillerato": {"materias": 6, "solicitudes": 6}}
+    assert superadmin.put("/superadmin/quotas", json=bad).status_code == 400  # más solicitudes que materias
+    # el "por aporte" antiguo ya no se configura ni se aplica
+    assert superadmin.put("/superadmin/limits", json={"requestType": "proceso_mejora", "scope": "aporte", "maxRequests": 4}).status_code == 400
+    mongo.request_limits.insert_one({"requestType": "proceso_mejora", "scope": "aporte", "maxRequests": 4, "isActive": True})
+    a = register_student(client, course="2do_Bach", paralelo="A1", specialty="Instalaciones Eléctricas y Automatización")
+    send = lambda subj: a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": a.link_id,  # noqa: E731
+                                                     "payload": {"subjects": subj}})
+    for subj in ["Filosofía", "Historia", "Matemática", "Física", "Química"]:
+        assert send([subj]).status_code == 201, subj
+    q = a.get("/me/requests/quota").json()
+    assert q["limite"] == 6 and q["consumido"] == 5 and q["disponible"] == 1
+    # Bachillerato: 6 materias pero solo 5 solicitudes → el contador lo dice y el servidor frena la sexta
+    new = {"escuela": {"materias": 4, "solicitudes": 4}, "colegio": {"materias": 5, "solicitudes": 3},
+           "bachillerato": {"materias": 6, "solicitudes": 5}}
+    r = superadmin.put("/superadmin/quotas", json=new)
+    assert r.status_code == 200, r.text
+    bach = next(x for x in r.json()["groups"] if x["key"] == "bachillerato")
+    assert bach["uso"] == {"estudiantes": 1, "sinMaterias": 0, "sinSolicitudes": 1}
+    assert mongo.user_events.find_one({"eventType": "QUOTAS_CHANGED"})["metadata"]["nuevo"] == new
+    q = a.get("/me/requests/quota").json()
+    assert q["disponible"] == 0 and q["limitadoPorSolicitudes"]["max"] == 5
+    r = send(["Biología"])
+    assert r.status_code == 400 and r.json()["code"] == "LIMIT_REACHED" and "Bachillerato" in r.json()["message"]
+    # Escuela sigue con 4 materias: la quinta materia no entra aunque vaya en otra solicitud
+    e = register_student(client, dni="0109876540", name="Pedro Luis Perez Lopez", ip="10.0.0.9")
+    for subj in [["Matemática", "Inglés"], ["Computación", "Estudios Sociales"]]:
+        assert e.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": e.link_id,
+                                            "payload": {"subjects": subj}}).status_code == 201
+    r = e.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": e.link_id,
+                                     "payload": {"subjects": ["Ciencias Naturales"]}})
+    assert r.status_code == 400 and "cupo de materias" in r.json()["message"]
+
+
+def test_superadmin_corrige_datos_de_estudiante_y_representante(client, superadmin, admin, aporte_activo, mongo):
+    """Datos mal ingresados antes de la base institucional: el SUPERADMIN los corrige con motivo; lo enviado no cambia."""
+    a = register_student(client)
+    sid = a.user["id"]
+    r = a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": a.link_id, "payload": {"subjects": ["Matemática"]}})
+    assert r.status_code == 201
+    rid = r.json()["_id"]
+    body = {"firstNames": "María José", "lastNames": "Pérez", "docType": "cedula", "cedula": VALID_STUDENT_DNI,
+            "course": "6to", "paralelo": "A", "reason": "Corrección pedida por secretaría"}
+    assert admin.patch(f"/superadmin/students/{sid}/profile", json=body).status_code == 403
+    assert superadmin.patch(f"/superadmin/students/{sid}/profile", json={**body, "reason": "corto"}).status_code == 400
+    assert superadmin.patch(f"/superadmin/students/{sid}/profile", json={**body, "paralelo": "Z"}).status_code == 400
+    # el documento no cambia si ya tiene solicitudes
+    r = superadmin.patch(f"/superadmin/students/{sid}/profile", json={**body, "cedula": "0109876540"})
+    assert r.status_code == 400 and "solicitudes" in r.json()["message"]
+    r = superadmin.patch(f"/superadmin/students/{sid}/profile", json=body)
+    assert r.status_code == 200 and r.json()["campos"] == ["curso", "nombres", "paralelo"], r.text
+    p = superadmin.get(f"/superadmin/students/{sid}").json()["profile"]
+    assert p["names"] == "María José Pérez" and p["course"] == "6to" and p["paralelo"] == "A"
+    ev = mongo.user_events.find_one({"eventType": "STUDENT_DATA_EDITED"})
+    assert ev["metadata"]["motivo"] == "Corrección pedida por secretaría" and "0105" not in str(ev)
+    assert mongo.requests.find_one({"_id": ObjectId(rid)})["studentName"] == "Maria Jose Perez Lopez"  # lo enviado no cambia
+    # representante: nombres, documento, teléfono y correo
+    rep_id = superadmin.get(f"/superadmin/students/{sid}").json()["representatives"][0]["id"]
+    rb = {"firstNames": "Juan Carlos", "lastNames": "Pérez", "docType": "cedula", "cedula": "0109876540",
+          "phone": "+1 917 325 0000", "email": "juan.perez@gmail.com", "reason": "El estudiante escribió mal los datos"}
+    r = superadmin.patch(f"/superadmin/representatives/{rep_id}", json=rb)
+    assert r.status_code == 200, r.text
+    x = r.json()
+    assert (x["names"], x["cedula"], x["phone"], x["email"]) == ("Juan Carlos Pérez", "0109876540", "+19173250000", "juan.perez@gmail.com")
+    assert mongo.user_events.find_one({"eventType": "REPRESENTATIVE_EDITED"})["metadata"]["motivo"] == rb["reason"]
+    assert superadmin.patch(f"/superadmin/representatives/{rep_id}", json={"cedula": "123"}).status_code == 400
+    # documento de otro representante ya registrado → conflicto
+    b = register_student(client, dni="0912345675", name="Pedro Luis Perez Lopez", rep_dni="0102030400", ip="10.0.0.7")
+    r = superadmin.patch(f"/superadmin/representatives/{rep_id}", json={"cedula": "0102030400"})
+    assert r.status_code == 409, r.text

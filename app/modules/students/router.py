@@ -122,21 +122,24 @@ class ConfirmIn(StrictModel):
     repCedula: str | None = Field(None, min_length=5, max_length=24)
     repEmail: str | None = Field(None, min_length=5, max_length=254)
     repPhone: str | None = Field(None, min_length=7, max_length=20)
+    # El estudiante vio el aviso de que el teléfono no es el registrado y decidió continuar con ese número.
+    repPhoneAck: bool = False
 
 
 REL_ART = {"Padre": "el padre", "Madre": "la madre"}
 
 
 def _match_representative(found: dict, body: ConfirmIn) -> dict | None:
-    """El representante escrito debe ser el representante legal registrado (documento y correo; el teléfono no se compara).
+    """El representante escrito debe ser el representante legal registrado (documento y correo). El teléfono se compara
+    con todos los registrados: si es otro, se avisa y el estudiante puede continuar (repPhoneAck).
     Devuelve el representante de la base que coincide, o lanza el error que debe ver el estudiante."""
     from app.modules.students import roster as rs
     from app.shared.validators.cedula import normalize_identity
     reps = found.get("representatives") or []
     if not reps:
         return None
-    if not (body.repCedula and body.repEmail):
-        raise BadRequest("Escribe el documento y el correo de tu representante legal.")
+    if not (body.repCedula and body.repEmail and body.repPhone):
+        raise BadRequest("Escribe el documento, el correo y el teléfono de tu representante legal.")
     legal = [x for x in reps if x.get("legal")] or reps  # si nadie figura como legal, vale cualquiera de los dos
     num = normalize_identity(body.repCedula, body.repDocType)
     match = next((x for x in legal if normalize_identity(x["cedula"], x.get("docType") or "cedula") == num), None)
@@ -152,6 +155,10 @@ def _match_representative(found: dict, body: ConfirmIn) -> dict | None:
     if match.get("email") and match["email"].strip().lower() != body.repEmail.strip().lower():
         raise AppError(400, "El correo del representante registrado en la institución no coincide con el ingresado.",
                        code="REP_EMAIL_MISMATCH")
+    known = [p for p in (match.get("phones") or []) + ([match["phone"]] if match.get("phone") else []) if p]
+    if known and not body.repPhoneAck and not any(rs.phones_match(body.repPhone, k) for k in known):
+        raise AppError(409, "El teléfono no corresponde con el registrado en la institución. Si es correcto (por ejemplo, "
+                            "un número nuevo), puedes continuar con este número.", code="REP_PHONE_DIFFERENT")
     return match
 
 
@@ -192,16 +199,14 @@ async def confirm_profile(body: ConfirmIn, request: Request, user: AuthUser = De
     if rep_match and rep_match["cedula"] != s["cedula"] and not already_linked:
         # Solo se vincula el representante legal que el estudiante escribió y se verificó: es quien autoriza.
         data = {k: rep_match.get(k) for k in ("names", "firstNames", "lastNames", "cedula", "docType")}
-        # Teléfono: el registrado en la institución (no se pide ni se compara); si no hay, el que escribió (opcional).
-        phone = rep_match.get("phone") or next(iter(rep_match.get("phones") or []), None) \
-            or (body.repPhone and re.sub(r"\D", "", body.repPhone)) or None
-        data.update({"phone": phone, "email": (body.repEmail or "").strip().lower()})
+        # Teléfono: el que escribió el estudiante (es uno de los registrados, o aceptó el aviso de que es otro).
+        data.update({"phone": re.sub(r"[^\d+]", "", body.repPhone or "") or None, "email": (body.repEmail or "").strip().lower()})
         rep, _ = await st.upsert_representative(data, user.oid)
         await st.link(user.oid, rep["_id"], rep_match["relationship"], True, user.user_id)
     done = await st.refresh_completion(user.oid)
     await _relock_rep(user)
     if not existing:
-        await _audit(user, request, "PROFILE_CONFIRMED_FROM_ROSTER")
+        await _audit(user, request, "PROFILE_CONFIRMED_FROM_ROSTER", {"repPhoneDifferent": True} if body.repPhoneAck else None)
     prof = await st.get_profile(user.oid)
     return to_json({"profile": st.profile_out(prof), "representatives": await st.links_of(user.oid), "completed": done,
                     "locks": await _locks(user)})
@@ -409,9 +414,19 @@ async def my_quota(requestType: str = "proceso_mejora", user: AuthUser = Depends
     except AppError:
         return {"aporte": None, "limite": 0, "consumido": 0, "disponible": 0}
     a = cupo["aporteActual"]
+    # El límite de solicitudes del SUPERADMIN (Plazos y límites) también cuenta: se muestra lo que de verdad puede enviar.
+    from app.modules.limits import service as limits
+    req_limit = await limits.remaining_requests(p["cedula"], user.oid, requestType, await limits.current_period(),
+                                                course=p["course"])
+    disponible = cupo["disponible"]
+    limited = None
+    if req_limit is not None and req_limit["left"] < disponible:
+        disponible = req_limit["left"]
+        limited = {"max": req_limit["max"], "scopeLabel": req_limit["scopeLabel"]}
     return to_json({"aporte": {"name": a["aporte"]["name"], "trimestre": a["trimestre"]["name"], "anio": a["anioLectivo"]["name"],
                                "endDate": a["aporte"]["endDate"]},
-                    "limite": cupo["limite"], "consumido": cupo["consumido"], "disponible": cupo["disponible"]})
+                    "limite": cupo["limite"], "consumido": cupo["consumido"], "disponible": disponible,
+                    "limitadoPorSolicitudes": limited})
 
 
 @router.post("/requests", status_code=201, dependencies=[Depends(Throttle("MeController.create", 10))])

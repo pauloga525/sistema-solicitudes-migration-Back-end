@@ -7,7 +7,6 @@ from typing import Any
 from bson import ObjectId
 
 from app.core.exceptions import BadRequest, Conflict, NotFound
-from app.modules.catalog import APORTE_QUOTA_BY_COURSE
 from app.modules.plazos.repository import AnioLectivoRepository, RequestReadRepository
 from app.modules.plazos.schemas import UpsertAnioLectivoDTO
 from app.shared.utilities.dates import parse_js_date
@@ -68,7 +67,12 @@ class PlazosService:
         aporte_actual = await self.find_aporte_actual()
         if aporte_actual is None:
             raise BadRequest("No hay un periodo de aportes activo actualmente.")
-        limite = APORTE_QUOTA_BY_COURSE[course]
+        # Materias por aporte según el nivel (Escuela, Colegio, Bachillerato; lo configura el SUPERADMIN) + excepción.
+        from app.modules.limits import quotas
+        from app.modules.limits.service import current_period
+        period = await current_period()
+        limite = (await quotas.quota_for(course))["materias"] + await quotas.student_extra(
+            student_dni, request_type, period["key"] if period else None)
         aporte = aporte_actual["aporte"]
         docs = await self.requests.find_for_quota(student_dni, request_type, aporte["startDate"], aporte["endDate"])
         consumido = 0

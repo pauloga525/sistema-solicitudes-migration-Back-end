@@ -91,6 +91,8 @@ def test_importar_y_confirmar(client, superadmin, aporte_activo, mongo):
     assert r.status_code == 400 and r.json()["code"] == "REP_NOT_LEGAL" and "la madre" in r.json()["message"]
     r = a.post("/me/profile/confirm", json={**base, **madre, "repEmail": "otra@gmail.com"})
     assert r.status_code == 400 and r.json()["message"] == "El correo del representante registrado en la institución no coincide con el ingresado."
+    r = a.post("/me/profile/confirm", json={**base, **madre, "repPhone": "0990000000"})
+    assert r.status_code == 409 and r.json()["code"] == "REP_PHONE_DIFFERENT"
     r = a.post("/me/profile/confirm", json={**base, "repDocType": "cedula", "repCedula": "0102030400",
                                             "repEmail": "x@gmail.com", "repPhone": "0991112223"})
     assert r.status_code == 400 and r.json()["code"] == "REP_DOC_MISMATCH"

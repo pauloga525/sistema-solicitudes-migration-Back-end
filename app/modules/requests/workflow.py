@@ -85,7 +85,7 @@ async def create_request(svc: RequestsService, dto: CreateRequestDTO, user: Auth
     period = await limits.current_period(now)
     async with limits.student_lock(dto.studentDni, dto.requestType):
         await limits.assert_within_deadline(dto.requestType, period, now)
-        await limits.assert_within_limits(dto.studentDni, user.oid, dto.requestType, period, now)
+        await limits.assert_within_limits(dto.studentDni, user.oid, dto.requestType, period, now, course=dto.course)
         # Una vez por materia y por trimestre (también si no se presentó o si la canceló).
         used = await limits.subjects_used_in_trimester(dto.studentDni, dto.requestType, period)
         repeated = [s for s in dto.payload["subjects"] if s in used]

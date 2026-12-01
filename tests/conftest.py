@@ -181,7 +181,8 @@ def split_name(full: str) -> dict:
 
 
 def register_student(client, dni: str = VALID_STUDENT_DNI, name: str = "Maria Jose Perez Lopez",
-                     rep_dni: str = VALID_REP_DNI, course: str = "5to", paralelo: str = "B", ip: str = "10.0.0.1") -> Actor:
+                     rep_dni: str = VALID_REP_DNI, course: str = "5to", paralelo: str = "B", ip: str = "10.0.0.1",
+                     specialty: str | None = None) -> Actor:
     a = Actor(client, ip)
     if rep_dni == dni:
         rep_dni = "0912345675" if dni != "0912345675" else "0105566772"
@@ -189,7 +190,8 @@ def register_student(client, dni: str = VALID_STUDENT_DNI, name: str = "Maria Jo
     r = a.post("/auth/register", json={"email": email, "password": "clave-estudiante-1", "confirmPassword": "clave-estudiante-1"})
     assert r.status_code == 201, r.text
     a.user = r.json()["user"]
-    r = a.put("/me/profile", json={**split_name(name), "cedula": dni, "course": course, "paralelo": paralelo})
+    r = a.put("/me/profile", json={**split_name(name), "cedula": dni, "course": course, "paralelo": paralelo,
+                                   **({"specialty": specialty} if specialty else {})})
     assert r.status_code == 200, r.text
     r = a.post("/me/representatives", json={**split_name(REP_NAME), "cedula": rep_dni, "phone": "0998765432",
                                             "email": f"rep{rep_dni}@uets.edu.ec", "relationship": "Padre", "isPrimary": True})

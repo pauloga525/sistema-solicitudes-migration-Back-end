@@ -148,12 +148,73 @@ async def toggle_deadline(id_: str, request: Request, actor: AuthUser = Depends(
 # ── límites ───────────────────────────────────────────────────────────────────
 @router.get("/limits")
 async def list_limits(_: AuthUser = Depends(require_superadmin)):
-    rows = await get_database()["request_limits"].find({}).sort([("requestType", 1), ("scope", 1)]).to_list(100)
+    """Límites adicionales por día o por semana. El límite por aporte ahora es el cupo por nivel (/quotas)."""
+    rows = await get_database()["request_limits"].find({"scope": {"$ne": "aporte"}}).sort([("requestType", 1), ("scope", 1)]).to_list(100)
     return to_json({"limits": [{"id": str(l["_id"]), "requestType": l["requestType"], "scope": l["scope"],
                                 "scopeLabel": limits.SCOPE_LABELS[l["scope"]], "maxRequests": l["maxRequests"],
-                                "isActive": l.get("isActive", True), "updatedAt": l.get("updatedAt")} for l in rows],
-                    "subjectQuota": {"basica": 4, "bachillerato": 6,
-                                     "note": "Cupo de materias por aporte del sistema original (4 hasta 10mo, 6 en Bachillerato)."}})
+                                "isActive": l.get("isActive", True), "updatedAt": l.get("updatedAt")} for l in rows]})
+
+
+# ── cupo por nivel (Escuela, Colegio, Bachillerato) ──────────────────────────
+class GroupQuotaIn(StrictModel):
+    materias: int = Field(ge=1, le=20)
+    solicitudes: int = Field(ge=1, le=20)
+
+
+class QuotasIn(StrictModel):
+    escuela: GroupQuotaIn
+    colegio: GroupQuotaIn
+    bachillerato: GroupQuotaIn
+
+
+async def _quota_usage(q: dict[str, dict[str, int]]) -> dict[str, dict[str, int]]:
+    """En el aporte vigente: cuántos estudiantes de cada nivel enviaron algo y cuántos ya usaron todo su cupo."""
+    from app.modules.limits import quotas
+    period = await limits.current_period()
+    out = {g: {"estudiantes": 0, "sinMaterias": 0, "sinSolicitudes": 0} for g in quotas.GROUPS}
+    if not period:
+        return out
+    per: dict[str, dict[str, Any]] = {}
+    async for r in get_database()["requests"].find(
+            {"requestType": "proceso_mejora", "status": {"$nin": ["rechazado", "cancelado"]},
+             "createdAt": {"$gte": period["startDate"], "$lte": period["endDate"]}}, {"studentDni": 1, "course": 1, "payload.subjects": 1}):
+        x = per.setdefault(r["studentDni"], {"course": r.get("course"), "materias": 0, "solicitudes": 0})
+        x["materias"] += len((r.get("payload") or {}).get("subjects") or [])
+        x["solicitudes"] += 1
+    for x in per.values():
+        g = quotas.group_of(x["course"] or "")
+        out[g]["estudiantes"] += 1
+        out[g]["sinMaterias"] += x["materias"] >= q[g]["materias"]
+        out[g]["sinSolicitudes"] += x["solicitudes"] >= q[g]["solicitudes"]
+    return out
+
+
+@router.get("/quotas")
+async def get_quotas(_: AuthUser = Depends(require_superadmin)):
+    from app.modules.limits import quotas
+    q = await quotas.get_quotas()
+    doc = await get_database()["system_settings"].find_one({"_id": quotas.DOC_ID}) or {}
+    usage = await _quota_usage(q)
+    period = await limits.current_period()
+    return to_json({"groups": [{"key": g, "label": x["label"], "range": x["range"], **q[g], "default": quotas.DEFAULTS[g],
+                                "uso": usage[g]} for g, x in quotas.GROUPS.items()],
+                    "aporte": {"trimestre": period["trimestre"], "aporte": period["aporte"]} if period else None,
+                    "updatedAt": doc.get("updatedAt")})
+
+
+@router.put("/quotas")
+async def put_quotas(body: QuotasIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    from app.modules.limits import quotas
+    new = body.model_dump()
+    for g, v in new.items():
+        if v["solicitudes"] > v["materias"]:
+            raise BadRequest(f"{quotas.GROUPS[g]['label']}: las solicitudes no pueden ser más que las materias "
+                             "(cada solicitud lleva al menos una materia).")
+    prev = await quotas.get_quotas()
+    await get_database()["system_settings"].update_one(
+        {"_id": quotas.DOC_ID}, {"$set": {"groups": new, "updatedAt": utcnow(), "updatedBy": actor.user_id}}, upsert=True)
+    await audit(actor, request, "QUOTAS_CHANGED", metadata={"anterior": prev, "nuevo": new})
+    return await get_quotas(actor)
 
 
 @router.post("/limits/preview")
@@ -163,6 +224,8 @@ async def preview_limit(body: PreviewIn, _: AuthUser = Depends(require_superadmi
 
 @router.put("/limits")
 async def put_limit(body: LimitIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    if body.scope == "aporte":
+        raise BadRequest("El límite por aporte se configura por nivel (Escuela, Colegio, Bachillerato) en «Cupo por nivel».")
     col = get_database()["request_limits"]
     prev = await col.find_one({"requestType": body.requestType, "scope": body.scope})
     await col.update_one({"requestType": body.requestType, "scope": body.scope},

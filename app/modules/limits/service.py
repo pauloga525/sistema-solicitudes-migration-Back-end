@@ -187,10 +187,31 @@ async def exception_extra(student_user_id: ObjectId | None, request_type: str, w
     return int(ex["extra"]) if ex else 0
 
 
+async def _group_request_limit(student_dni: str, student_user_id: ObjectId | None, request_type: str,
+                               period: dict[str, Any] | None, course: str | None, now: datetime) -> dict[str, Any] | None:
+    """Solicitudes por aporte según el nivel del estudiante (Escuela, Colegio o Bachillerato)."""
+    if request_type != "proceso_mejora" or not course or not period:
+        return None
+    from app.modules.limits import quotas
+    win = window_for("aporte", period, now)
+    if not win:
+        return None
+    key, start, end = win
+    allowed = (await quotas.quota_for(course))["solicitudes"] + await exception_extra(student_user_id, request_type, key)
+    used = await count_in_window(student_dni, request_type, start, end)
+    g = quotas.GROUPS[quotas.group_of(course)]
+    return {"left": max(0, allowed - used), "max": allowed, "scope": "aporte", "scopeLabel": f"por aporte en {g['label']}"}
+
+
 async def assert_within_limits(student_dni: str, student_user_id: ObjectId | None, request_type: str,
-                               period: dict[str, Any] | None, now: datetime | None = None) -> None:
+                               period: dict[str, Any] | None, now: datetime | None = None, course: str | None = None) -> None:
     now = now or utcnow()
-    async for lim in get_database()["request_limits"].find({"requestType": request_type, "isActive": True}):
+    grp = await _group_request_limit(student_dni, student_user_id, request_type, period, course, now)
+    if grp and grp["left"] <= 0:
+        raise AppError(400, f"Alcanzaste el máximo de {grp['max']} solicitudes {grp['scopeLabel']}.", code="LIMIT_REACHED")
+    # Límites adicionales por día o por semana. El "por aporte" antiguo lo reemplaza el cupo por nivel.
+    async for lim in get_database()["request_limits"].find({"requestType": request_type, "isActive": True,
+                                                            "scope": {"$ne": "aporte"}}):
         win = window_for(lim["scope"], period, now)
         if not win:
             continue
@@ -200,6 +221,26 @@ async def assert_within_limits(student_dni: str, student_user_id: ObjectId | Non
         if used >= allowed:
             raise AppError(400, f"Alcanzaste el máximo de {allowed} solicitud(es) {SCOPE_LABELS[lim['scope']]} para este trámite.",
                            code="LIMIT_REACHED")
+
+
+async def remaining_requests(student_dni: str, student_user_id: ObjectId | None, request_type: str,
+                             period: dict[str, Any] | None, now: datetime | None = None,
+                             course: str | None = None) -> dict[str, Any] | None:
+    """Cuántas solicitudes más puede enviar el estudiante según los límites del SUPERADMIN (el más estricto), o None
+    si no hay ninguno activo. Sirve para que el contador del estudiante muestre lo que de verdad puede enviar."""
+    now = now or utcnow()
+    best: dict[str, Any] | None = await _group_request_limit(student_dni, student_user_id, request_type, period, course, now)
+    async for lim in get_database()["request_limits"].find({"requestType": request_type, "isActive": True,
+                                                            "scope": {"$ne": "aporte"}}):
+        win = window_for(lim["scope"], period, now)
+        if not win:
+            continue
+        key, start, end = win
+        allowed = int(lim["maxRequests"]) + await exception_extra(student_user_id, request_type, key)
+        left = max(0, allowed - await count_in_window(student_dni, request_type, start, end))
+        if best is None or left < best["left"]:
+            best = {"left": left, "max": allowed, "scope": lim["scope"], "scopeLabel": SCOPE_LABELS[lim["scope"]]}
+    return best
 
 
 async def limit_preview(request_type: str, scope: str, max_requests: int) -> dict[str, Any]:

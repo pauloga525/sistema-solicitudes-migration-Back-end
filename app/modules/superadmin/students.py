@@ -50,10 +50,37 @@ class UnlockIn(StrictModel):
 
 
 class RepEditIn(StrictModel):
-    names: str | None = Field(None, min_length=5, max_length=120)
-    phone: str | None = Field(None, pattern=r"^0\d{8,9}$")
+    names: str | None = Field(None, min_length=5, max_length=120)  # compatibilidad: nombre completo en un campo
+    firstNames: str | None = Field(None, min_length=2, max_length=60)
+    lastNames: str | None = Field(None, min_length=1, max_length=60)
+    docType: Literal["cedula", "pasaporte"] | None = None
+    cedula: str | None = Field(None, min_length=5, max_length=24)
+    phone: str | None = Field(None, pattern=r"^\+?\d[\d ]{6,19}$")
     email: str | None = Field(None, max_length=254)
     isActive: bool | None = None
+    reason: str | None = Field(None, min_length=10, max_length=500)
+
+
+class StudentEditIn(StrictModel):
+    firstNames: str = Field(min_length=2, max_length=60)
+    lastNames: str = Field(min_length=1, max_length=60)
+    docType: Literal["cedula", "pasaporte"] = "cedula"
+    cedula: str = Field(min_length=5, max_length=24)
+    course: str = Field(min_length=2, max_length=20)
+    paralelo: str = Field(min_length=1, max_length=4)
+    specialty: str | None = Field(None, max_length=80)
+    reason: str = Field(min_length=10, max_length=500)
+
+
+def _sa_name(first: str, last: str, who: str) -> tuple[str, str, str]:
+    """Nombres corregidos por el SUPERADMIN: solo letras. Se acepta un solo apellido (así vienen algunos datos oficiales)."""
+    from app.shared.validators.cedula import is_letters_only
+    first, last = re.sub(r"\s+", " ", first).strip(), re.sub(r"\s+", " ", last).strip()
+    if not first or not is_letters_only(first):
+        raise BadRequest(f"Los nombres {who} solo pueden tener letras")
+    if not last or not is_letters_only(last):
+        raise BadRequest(f"Los apellidos {who} solo pueden tener letras")
+    return first, last, f"{first} {last}"
 
 
 def _fold(s: str | None) -> str:
@@ -144,6 +171,54 @@ async def student_detail(id_: str, request: Request, actor: AuthUser = Depends(r
 async def _in_roster(email: str | None) -> bool:
     from app.modules.students.roster import find_for_email
     return bool(await find_for_email(email))
+
+
+@router.patch("/students/{id_}/profile")
+async def edit_student_profile(id_: str, body: StudentEditIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    """Corrige los datos del estudiante (nombres, documento, curso, paralelo). Las solicitudes ya enviadas conservan
+    los datos con que se enviaron. El documento solo se cambia si el estudiante no tiene solicitudes."""
+    from pymongo.errors import DuplicateKeyError
+
+    from app.core.exceptions import Conflict
+    from app.modules.catalog import BACH_COURSES, COURSES, paralelos_for
+    oid = parse_object_id(id_)
+    db = get_database()
+    if not await db["users"].find_one({"_id": oid, "role": "STUDENT"}, {"_id": 1}):
+        raise NotFound("Estudiante no encontrado")
+    prof = await st.get_profile(oid)
+    if not prof:
+        raise BadRequest("El estudiante todavía no registró sus datos: no hay nada que corregir")
+    first, last, names = _sa_name(body.firstNames, body.lastNames, "del estudiante")
+    if body.course not in COURSES:
+        raise BadRequest("Curso no válido")
+    spec = body.specialty if body.course in BACH_COURSES else None
+    if body.course in BACH_COURSES and not spec:
+        raise BadRequest("Elige la especialidad")
+    if body.paralelo not in paralelos_for(body.course, spec):
+        raise BadRequest("El paralelo no corresponde al curso" + (" y la especialidad" if spec else ""))
+    old = st.profile_out(prof) or {}
+    fields: dict[str, Any] = {"namesEnc": st.enc(names), "firstNamesEnc": st.enc(first), "lastNamesEnc": st.enc(last),
+                              "course": body.course, "paralelo": body.paralelo, "specialty": spec, "updatedAt": utcnow(),
+                              "editedBySuperadmin": {"at": utcnow(), "by": actor.user_id, "reason": body.reason.strip()}}
+    doc_changed = (body.cedula.strip().upper() != str(old.get("cedula") or "").upper()) or body.docType != old.get("docType")
+    if doc_changed:
+        if await db["requests"].count_documents({"studentUserId": oid}, limit=1):
+            raise BadRequest("El documento no se puede cambiar porque el estudiante ya tiene solicitudes registradas "
+                             "(quedan con el documento con que se enviaron).")
+        num = st.assert_identity(body.cedula, body.docType, " del estudiante")
+        h = hash_field(num)
+        fields.update({"cedulaEnc": st.enc(num), "cedulaHash": h, "docType": body.docType,
+                       "padronMatch": await st.padron_match(h)})
+    try:
+        await db["student_profiles"].update_one({"_id": prof["_id"]}, {"$set": fields})
+    except DuplicateKeyError as exc:
+        raise Conflict("Ese documento ya pertenece a otro estudiante.") from exc
+    changed = sorted([k for k, a, b in (("nombres", old.get("names"), names), ("curso", old.get("course"), body.course),
+                                        ("paralelo", old.get("paralelo"), body.paralelo),
+                                        ("especialidad", old.get("specialty"), spec)) if a != b] + (["documento"] if doc_changed else []))
+    await audit(actor, request, "STUDENT_DATA_EDITED", target={"_id": oid, "role": "STUDENT"},
+                metadata={"campos": changed, "motivo": body.reason.strip()})
+    return {"ok": True, "campos": changed}
 
 
 class ManualIn(StrictModel):
@@ -262,18 +337,47 @@ async def rep_detail(id_: str, request: Request, actor: AuthUser = Depends(requi
 
 @router.patch("/representatives/{id_}")
 async def rep_edit(id_: str, body: RepEditIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    """Corrige los datos del representante (nombres, documento, teléfono, correo). Cambia para todos los estudiantes
+    vinculados a él; las solicitudes ya enviadas conservan los datos con que se enviaron."""
+    from pymongo.errors import DuplicateKeyError
+
+    from app.core.exceptions import Conflict
+    from app.modules.students.router import _rep_email
     oid = parse_object_id(id_)
-    r = await get_database()["representatives"].find_one({"_id": oid})
+    db = get_database()
+    r = await db["representatives"].find_one({"_id": oid})
     if not r:
         raise NotFound("Representante no encontrado")
     data = body.model_dump(exclude_none=True)
-    if "names" in data:
+    reason = (data.pop("reason", None) or "").strip()
+    upd: dict[str, Any] = {}
+    if "firstNames" in data or "lastNames" in data:
+        first, last, names = _sa_name(data.get("firstNames") or st.dec(r.get("firstNamesEnc")) or "",
+                                      data.get("lastNames") or st.dec(r.get("lastNamesEnc")) or "", "del representante")
+        upd.update({"firstNames": first, "lastNames": last, "names": names})
+    elif "names" in data:
         st.assert_person_name(data["names"], "El nombre")
-    await st.update_rep_data(oid, {k: v for k, v in data.items() if k != "isActive"}, only_if_single_owner=None)
+        upd["names"] = re.sub(r"\s+", " ", data["names"]).strip()
+    if "phone" in data:
+        upd["phone"] = re.sub(r"[^\d+]", "", data["phone"])
+    if "email" in data:
+        upd["email"] = _rep_email(data["email"]) if data["email"].strip() else None
+    if upd:
+        await st.update_rep_data(oid, upd, only_if_single_owner=None)
+    if "cedula" in data or "docType" in data:
+        doc_type = data.get("docType") or r.get("docType") or "cedula"
+        num = st.assert_identity(data.get("cedula") or st.dec(r.get("cedulaEnc")) or "", doc_type, " del representante")
+        try:
+            await db["representatives"].update_one({"_id": oid}, {"$set": {"cedulaEnc": st.enc(num), "cedulaHash": hash_field(num),
+                                                                          "docType": doc_type, "updatedAt": utcnow()}})
+        except DuplicateKeyError as exc:
+            raise Conflict("Ya existe otro representante con ese documento. Vincula ese representante al estudiante en su lugar.") from exc
+        upd["documento"] = True
     if "isActive" in data:
-        await get_database()["representatives"].update_one({"_id": oid}, {"$set": {"isActive": data["isActive"], "updatedAt": utcnow()}})
-    await audit(actor, request, "USER_UPDATED", metadata={"representativeId": id_, "fields": sorted(data)})
-    return to_json(st.rep_out(await get_database()["representatives"].find_one({"_id": oid})))
+        await db["representatives"].update_one({"_id": oid}, {"$set": {"isActive": data["isActive"], "updatedAt": utcnow()}})
+    await audit(actor, request, "REPRESENTATIVE_EDITED", metadata={"representativeId": id_, "campos": sorted(set(upd) | ({"isActive"} & set(data))),
+                                                                   **({"motivo": reason} if reason else {})})
+    return to_json(st.rep_out(await db["representatives"].find_one({"_id": oid})))
 
 
 # ── vínculos ──────────────────────────────────────────────────────────────────
