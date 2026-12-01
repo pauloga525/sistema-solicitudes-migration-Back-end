@@ -58,3 +58,27 @@ def test_confirmacion_a_medias_se_completa(client, superadmin, aporte_activo, mo
     assert r.status_code == 200 and r.json()["completed"] and len(r.json()["representatives"]) == 1, r.text
     # con datos del representante incorrectos sigue rechazando
     assert a.post("/me/profile/confirm", json={**body, "repEmail": "otro@gmail.com"}).status_code == 400
+
+
+def test_telefonos_del_representante_cualquiera_sirve():
+    from app.modules.students.roster import phones_match, phones_of
+    assert phones_of("0984111222/072800000/") == ["0984111222", "072800000"]
+    assert phones_of("1 917 3250000/") == ["19173250000"] or "19173250000" in phones_of("1 917 3250000/")
+    assert phones_of("0996000111/2386000/") == ["0996000111", "2386000"]
+    assert "0981000111" in phones_of("0981000111 0985000222") and "0985000222" in phones_of("0981000111 0985000222")
+    assert phones_match("0996000111", "+593 99 600 0111") and phones_match("2386000", "072386000")
+    assert phones_match("19173250000", "+1 917 325 0000")
+    assert not phones_match("0996000111", "0996000112") and not phones_match("123", "123")
+
+
+def test_confirmar_sin_telefono(client, superadmin, aporte_activo, mongo):
+    madre = ("ROSA", "RUIZ", "PAZ", "CI", "0102030400", "0984111222/072800000/1 917 3250000/", "rosa@gmail.com", "SI")
+    rows = [row("hijo.cinco.est@uets.edu.ec", "LUIS", "MORA", "RUIZ", "EDUCACIÓN GENERAL BÁSICA Básica Media 5 B ", "CI", "0105566772", madre=madre)]
+    assert superadmin.post("/superadmin/roster/import", files={"archivo": ("b.xlsx", xlsx(rows))}).status_code == 200
+    a = Actor(client, "10.0.4.1")
+    a.post("/auth/register", json={"email": "hijo.cinco.est@uets.edu.ec", "password": "clave-estudiante-1", "confirmPassword": "clave-estudiante-1"})
+    body = {"course": "5to", "paralelo": "B", "repCedula": "0102030400", "repEmail": "rosa@gmail.com"}
+    # el teléfono no se pide ni se compara: basta documento y correo; se guarda el número registrado en la institución
+    r = a.post("/me/profile/confirm", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["representatives"][0]["phone"] == "0984111222"

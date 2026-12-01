@@ -88,8 +88,36 @@ def _doc(kind: Any, number: Any) -> tuple[str, str] | None:
 
 
 def phones_of(v: Any) -> list[str]:
-    """Todos los números de la celda ('2999999/0999999999/' → ['2999999', '0999999999'])."""
-    return [d for d in (re.sub(r"\D", "", p) for p in re.split(r"[/,;\s]+", _s(v)) if p) if len(d) >= 7]
+    """Todos los números de la celda. Separadores: / , ; | o salto de línea ('0984147446/072807260/').
+    Dentro de cada parte se quitan espacios y signos ('1 917 3250913' → '19173250913'); si la parte trae varios
+    números separados solo por espacios, también se toma cada uno."""
+    out: list[str] = []
+    for part in re.split(r"[/,;|\n]+", str(v if v is not None else "")):
+        whole = re.sub(r"\D", "", part)
+        cands = [whole] + [re.sub(r"\D", "", t) for t in part.split()]
+        for d in cands:
+            if len(d) >= 7 and d not in out:
+                out.append(d)
+    return out
+
+
+def _core(v: Any) -> str:
+    """Dígitos sin prefijos: +593 / 593 / 0 inicial (0991234567 = +593 99 123 4567 = 991234567)."""
+    d = re.sub(r"\D", "", str(v if v is not None else ""))
+    if d.startswith("00"):
+        d = d[2:]
+    if d.startswith("593") and len(d) >= 11:
+        d = d[3:]
+    return d.lstrip("0")
+
+
+def phones_match(a: Any, b: Any) -> bool:
+    """Mismo número aunque uno tenga prefijo de país o de provincia: iguales, o uno termina en el otro (mín. 7 dígitos).
+    Ej.: '2386205' = '072386205'; '19173250913' = '+1 917 325 0913'; '0991234567' = '+593991234567'."""
+    x, y = _core(a), _core(b)
+    if len(x) < 7 or len(y) < 7:
+        return False
+    return x == y or x.endswith(y) or y.endswith(x)
 
 
 def phone_key(v: Any) -> str:
