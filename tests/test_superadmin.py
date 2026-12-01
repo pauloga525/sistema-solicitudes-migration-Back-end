@@ -614,7 +614,7 @@ def test_cupo_por_nivel(client, superadmin, admin, aporte_activo, mongo):
 
 
 def test_superadmin_corrige_datos_de_estudiante_y_representante(client, superadmin, admin, aporte_activo, mongo):
-    """Datos mal ingresados antes de la base institucional: el SUPERADMIN los corrige con motivo; lo enviado no cambia."""
+    """Datos mal ingresados antes de la base institucional: el SUPERADMIN los corrige con motivo; el nombre llega a las solicitudes."""
     a = register_student(client)
     sid = a.user["id"]
     r = a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": a.link_id, "payload": {"subjects": ["Matemática"]}})
@@ -634,7 +634,13 @@ def test_superadmin_corrige_datos_de_estudiante_y_representante(client, superadm
     assert p["names"] == "María José Pérez" and p["course"] == "6to" and p["paralelo"] == "A"
     ev = mongo.user_events.find_one({"eventType": "STUDENT_DATA_EDITED"})
     assert ev["metadata"]["motivo"] == "Corrección pedida por secretaría" and "0105" not in str(ev)
-    assert mongo.requests.find_one({"_id": ObjectId(rid)})["studentName"] == "Maria Jose Perez Lopez"  # lo enviado no cambia
+    assert r.json()["solicitudesActualizadas"] == 1
+    req = mongo.requests.find_one({"_id": ObjectId(rid)})
+    # el nombre corregido llega a la solicitud (docente y administración); curso y paralelo quedan como se enviaron
+    assert req["studentName"] == "María José Pérez" and req["course"] != "6to"
+    assert mongo.users.find_one({"_id": ObjectId(sid)})["name"] == "María José Pérez"
+    # guardar otra vez no vuelve a tocar solicitudes ya sincronizadas
+    assert superadmin.patch(f"/superadmin/students/{sid}/profile", json=body).json()["solicitudesActualizadas"] == 0
     # representante: nombres, documento, teléfono y correo
     rep_id = superadmin.get(f"/superadmin/students/{sid}").json()["representatives"][0]["id"]
     rb = {"firstNames": "Juan Carlos", "lastNames": "Pérez", "docType": "cedula", "cedula": "0109876540",

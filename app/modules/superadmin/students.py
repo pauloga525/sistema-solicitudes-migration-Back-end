@@ -265,8 +265,9 @@ async def _in_roster(email: str | None) -> bool:
 
 @router.patch("/students/{id_}/profile")
 async def edit_student_profile(id_: str, body: StudentEditIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
-    """Corrige los datos del estudiante (nombres, documento, curso, paralelo). Las solicitudes ya enviadas conservan
-    los datos con que se enviaron. El documento solo se cambia si el estudiante no tiene solicitudes."""
+    """Corrige los datos del estudiante (nombres, documento, curso, paralelo). El nombre se actualiza también en sus
+    solicitudes; curso, paralelo y documento quedan como se enviaron (de ellos dependen las materias de cada docente).
+    El documento solo se cambia si el estudiante no tiene solicitudes."""
     from pymongo.errors import DuplicateKeyError
 
     from app.core.exceptions import Conflict
@@ -303,12 +304,17 @@ async def edit_student_profile(id_: str, body: StudentEditIn, request: Request, 
         await db["student_profiles"].update_one({"_id": prof["_id"]}, {"$set": fields})
     except DuplicateKeyError as exc:
         raise Conflict("Ese documento ya pertenece a otro estudiante.") from exc
+    # El nombre corregido se refleja en sus solicitudes (lo ven el docente, la administración y el PDF) y en la cuenta.
+    # Se sincroniza aunque no haya cambiado ahora: guardar de nuevo repara solicitudes con un nombre anterior.
+    synced = (await db["requests"].update_many({"studentUserId": oid, "studentName": {"$ne": names}},
+                                               {"$set": {"studentName": names}})).modified_count
+    await db["users"].update_one({"_id": oid}, {"$set": {"name": names, "updatedAt": utcnow()}})
     changed = sorted([k for k, a, b in (("nombres", old.get("names"), names), ("curso", old.get("course"), body.course),
                                         ("paralelo", old.get("paralelo"), body.paralelo),
                                         ("especialidad", old.get("specialty"), spec)) if a != b] + (["documento"] if doc_changed else []))
     await audit(actor, request, "STUDENT_DATA_EDITED", target={"_id": oid, "role": "STUDENT"},
-                metadata={"campos": changed, "motivo": body.reason.strip()})
-    return {"ok": True, "campos": changed}
+                metadata={"campos": changed, "motivo": body.reason.strip(), "solicitudesActualizadas": synced})
+    return {"ok": True, "campos": changed, "solicitudesActualizadas": synced}
 
 
 class ManualIn(StrictModel):
