@@ -42,6 +42,12 @@ class SecurityMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         if request.method not in SAFE_METHODS:
             if not csrf_matches(request.cookies.get(CSRF_COOKIE), request.headers.get(CSRF_HEADER)):
+                if request.headers.get(CSRF_HEADER) and not request.cookies:
+                    # El navegador envió el token pero ninguna cookie: las está bloqueando (típico de celulares cuando el
+                    # sistema y su servidor están en dominios distintos). Se explica en lugar del mensaje genérico.
+                    return JSONResponse({"message": "Tu navegador está bloqueando las cookies del sistema y no se puede iniciar sesión. "
+                                                    "Prueba desde otro navegador o computadora, o avisa al Departamento de Sistemas.",
+                                         "error": "Forbidden", "statusCode": 403, "code": "AUTH_COOKIES_BLOCKED"}, status_code=403)
                 return JSONResponse({"message": "Token de seguridad inválido. Recarga la página e inténtalo de nuevo.",
                                      "error": "Forbidden", "statusCode": 403, "code": "AUTH_CSRF"}, status_code=403)
         response = await call_next(request)

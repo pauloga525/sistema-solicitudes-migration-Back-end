@@ -484,3 +484,9 @@ def test_cedula_exterior_codigo_30():
     assert v("3050374721")          # ecuatoriano registrado en el exterior
     assert not v("3050374722")      # dígito verificador incorrecto
     assert not v("2550374721") and not v("3150374721")  # códigos de provincia inexistentes
+
+
+def test_cookies_bloqueadas_mensaje_claro(client):
+    """Navegador que bloquea las cookies (celular con el sistema en otro dominio): llega el token pero ninguna cookie."""
+    r = client.post("/auth/google", json={"credential": "x" * 40}, headers={"X-CSRF-Token": "a" * 32})
+    assert r.status_code == 403 and r.json()["code"] == "AUTH_COOKIES_BLOCKED" and "bloqueando las cookies" in r.json()["message"]
