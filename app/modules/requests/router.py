@@ -103,7 +103,7 @@ async def create(request: Request, body=Depends(json_body), svc: RequestsService
 async def preview(request: Request, body=Depends(json_body), pdf: PdfService = Depends(pdf_service)):
     user = await require_student(request, await _active(request))
     from app.modules.system.submission_window import assert_open
-    await assert_open()
+    await assert_open(user.oid)
     dto, extra = await _student_dto(user, body)
     return Response(content=await pdf.generate_preview_pdf(dto, extra), status_code=201, media_type="application/pdf",
                     headers={"Content-Disposition": 'inline; filename="preview.pdf"'})

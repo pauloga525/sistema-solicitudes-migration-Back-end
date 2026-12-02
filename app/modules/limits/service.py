@@ -84,7 +84,10 @@ async def current_period(at: datetime | None = None) -> dict[str, Any] | None:
     return {"key": f"ventana:{start.strftime('%Y%m%d%H%M')}", "startDate": start, "endDate": end,
             "trimestre": s.get("submissionTrimestre"), "anio": "Periodo de envío",
             "aporte": f"del {fmt_local(start)} al {fmt_local(end)}",
-            "label": f"del {fmt_local(start)} al {fmt_local(end)}", "isCurrent": start <= now <= end}
+            "label": f"del {fmt_local(start)} al {fmt_local(end)}", "isCurrent": start <= now <= end,
+            # Para contar cupo y "una materia por periodo": desde el inicio hasta que se defina otro periodo
+            # (los estudiantes con permiso especial pueden enviar después del cierre y cuentan en este mismo periodo).
+            "countEnd": datetime(9999, 1, 1, tzinfo=timezone.utc)}
 
 
 async def list_periods() -> list[dict[str, Any]]:
@@ -113,7 +116,7 @@ async def period_for_request(request: dict[str, Any]) -> dict[str, Any] | None:
 
 def trimester_range(period: dict[str, Any], periods: list[dict[str, Any]] | None = None) -> tuple[datetime, datetime]:
     """Rango en el que una materia se pide una sola vez: el periodo de envío completo."""
-    return period["startDate"], period["endDate"]
+    return period["startDate"], period.get("countEnd") or period["endDate"]
 
 
 async def subjects_used_in_trimester(student_dni: str, request_type: str, period: dict[str, Any] | None) -> set[str]:
@@ -139,7 +142,7 @@ def window_for(scope: str, period: dict[str, Any] | None, at: datetime) -> tuple
     if scope == "aporte":
         if not period:
             return None
-        return f"aporte:{period['key']}", period["startDate"], period["endDate"]
+        return f"aporte:{period['key']}", period["startDate"], period.get("countEnd") or period["endDate"]
     if scope == "day":
         start = local.replace(hour=0, minute=0, second=0, microsecond=0)
         return f"day:{start.date().isoformat()}", start.astimezone(timezone.utc), (start + timedelta(days=1)).astimezone(timezone.utc)

@@ -433,7 +433,7 @@ async def my_quota(requestType: str = "proceso_mejora", user: AuthUser = Depends
 async def create_mine(body: MyRequestIn, request: Request, user: AuthUser = Depends(require_student),
                       svc: RequestsService = Depends(service)):
     from app.modules.system.submission_window import assert_open
-    await assert_open()  # primero el cierre por fechas: es el motivo que el estudiante debe ver
+    await assert_open(user.oid)  # primero el cierre por fechas: es el motivo que el estudiante debe ver
     dto = await build_dto(user, body)
     doc = await workflow.create_request(svc, dto, user, client_ip(request), extra_fields=await _doc_types(user, body))
     return JSONResponse(status_code=201, content=to_json(_mine_out(doc)))
@@ -442,7 +442,7 @@ async def create_mine(body: MyRequestIn, request: Request, user: AuthUser = Depe
 @router.post("/requests/preview", dependencies=[Depends(Throttle("MeController.preview"))])
 async def preview_mine(body: MyRequestIn, user: AuthUser = Depends(require_student), pdf=Depends(pdf_service)):
     from app.modules.system.submission_window import assert_open
-    await assert_open()
+    await assert_open(user.oid)
     dto = await build_dto(user, body)
     return Response(content=await pdf.generate_preview_pdf(dto, await _doc_types(user, body)), media_type="application/pdf",
                     headers={"Content-Disposition": 'inline; filename="preview.pdf"'})

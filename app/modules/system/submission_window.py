@@ -14,7 +14,16 @@ from app.modules.system.service import get_settings_doc, update_settings
 from app.shared.utilities.dates import utcnow
 
 
-async def get_window(now: datetime | None = None) -> dict[str, Any]:
+async def active_pass(user_id: Any, now: datetime | None = None) -> dict[str, Any] | None:
+    """Permiso especial vigente del estudiante: puede enviar aunque el periodo general esté cerrado."""
+    if not user_id:
+        return None
+    from app.database.connection import get_database
+    return await get_database()["submission_passes"].find_one(
+        {"studentUserId": user_id, "active": True, "until": {"$gt": now or utcnow()}}, sort=[("until", -1)])
+
+
+async def get_window(now: datetime | None = None, user_id: Any = None) -> dict[str, Any]:
     s = await get_settings_doc()
     start, end = s.get("submissionStart"), s.get("submissionEnd")
     now = now or utcnow()
@@ -25,7 +34,8 @@ async def get_window(now: datetime | None = None) -> dict[str, Any]:
             "start": to_local(start) if start else None, "end": to_local(end) if end else None,
             "message": None if is_open else (closed_message(start, end, now) if configured else
                                              "La institución todavía no definió las fechas para enviar solicitudes."),
-            "trimestre": s.get("submissionTrimestre"), "updatedAt": s.get("submissionUpdatedAt")}
+            "trimestre": s.get("submissionTrimestre"), "updatedAt": s.get("submissionUpdatedAt"),
+            "passUntil": None}
 
 
 def closed_message(start: datetime, end: datetime, now: datetime) -> str:
@@ -35,8 +45,18 @@ def closed_message(start: datetime, end: datetime, now: datetime) -> str:
     return f"El envío de solicitudes está cerrado. Estuvo habilitado del {fmt_local(start)} al {fmt_local(end)}."
 
 
-async def assert_open() -> None:
+async def window_for_user(user_id: Any) -> dict[str, Any]:
+    """Estado del envío para un estudiante: el general o, si está cerrado, su permiso especial."""
     w = await get_window()
+    if not w["open"] and w["configured"]:
+        p = await active_pass(user_id)
+        if p:
+            w.update({"open": True, "state": "permiso", "message": None, "passUntil": to_local(p["until"])})
+    return w
+
+
+async def assert_open(user_id: Any = None) -> None:
+    w = await window_for_user(user_id) if user_id else await get_window()
     if not w["open"]:
         raise AppError(400, w["message"], code="SUBMISSION_CLOSED")
 

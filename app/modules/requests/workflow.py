@@ -80,7 +80,7 @@ async def create_request(svc: RequestsService, dto: CreateRequestDTO, user: Auth
                          extra_fields: dict[str, Any] | None = None) -> dict[str, Any]:
     """Creación del estudiante: candado → plazo → límites → reglas originales → inserción → evento."""
     from app.modules.system.submission_window import assert_open
-    await assert_open()  # activación del sistema (fechas que define el administrador)
+    await assert_open(user.oid)  # periodo de envío o permiso especial del estudiante
     now = utcnow()
     period = await limits.current_period(now)
     async with limits.student_lock(dto.studentDni, dto.requestType):

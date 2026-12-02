@@ -320,3 +320,67 @@ async def put_params(body: ParamsIn, request: Request, actor: AuthUser = Depends
     await apply_retention(get_database())
     await audit(actor, request, "SETTINGS_CHANGED", metadata=data)
     return await get_cfg(actor)
+
+
+# ── permisos especiales de envío (solo ciertos estudiantes) ──────────────────
+class PassIn(StrictModel):
+    studentUserIds: list[str] = Field(min_length=1, max_length=200)
+    until: str = Field(min_length=10, max_length=40)
+    reason: str = Field(min_length=10, max_length=500)
+
+
+@router.get("/submission-passes")
+async def list_passes(_: AuthUser = Depends(require_superadmin)):
+    """Estudiantes que pueden enviar aunque el periodo general esté cerrado."""
+    db = get_database()
+    now = utcnow()
+    rows = await db["submission_passes"].find({}).sort("createdAt", -1).to_list(1000)
+    ids = [r["studentUserId"] for r in rows]
+    profs = {p["userId"]: p async for p in db["student_profiles"].find({"userId": {"$in": ids}}, {"userId": 1, "namesEnc": 1, "course": 1, "paralelo": 1})}
+    users = {u["_id"]: u async for u in db["users"].find({"_id": {"$in": ids}}, {"email": 1})}
+    out = []
+    for r in rows:
+        p = profs.get(r["studentUserId"], {})
+        state = "revocado" if not r.get("active") else ("vigente" if limits._utc(r["until"]) > now else "vencido")
+        out.append({"id": str(r["_id"]), "studentUserId": str(r["studentUserId"]), "studentName": st.dec(p.get("namesEnc")),
+                    "email": users.get(r["studentUserId"], {}).get("email"), "course": p.get("course"), "paralelo": p.get("paralelo"),
+                    "until": limits.to_local(r["until"]), "reason": r.get("reason"), "state": state, "createdAt": r["createdAt"],
+                    "revokedAt": r.get("revokedAt")})
+    return to_json(out)
+
+
+@router.post("/submission-passes", status_code=201)
+async def grant_passes(body: PassIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    """Permite enviar solicitudes solo a estos estudiantes hasta la fecha indicada, sin abrir el sistema para todos.
+    Rigen las demás reglas (cupo por nivel, una materia por periodo), contadas en el periodo de envío definido."""
+    db = get_database()
+    if not await limits.current_period():
+        raise BadRequest("Primero define el periodo de envío (sus fechas sirven para contar el cupo de cada estudiante).")
+    until = limits.parse_local(body.until)
+    if until <= utcnow():
+        raise BadRequest("La fecha límite del permiso debe ser posterior a este momento.")
+    oids = list(dict.fromkeys(parse_object_id(i) for i in body.studentUserIds))
+    found = {u["_id"] async for u in db["users"].find({"_id": {"$in": oids}, "role": "STUDENT"}, {"_id": 1})}
+    if len(found) != len(oids):
+        raise NotFound("Alguno de los estudiantes no existe")
+    now = utcnow()
+    # Un permiso vigente por estudiante: el anterior queda reemplazado (no se borra).
+    await db["submission_passes"].update_many({"studentUserId": {"$in": oids}, "active": True},
+                                              {"$set": {"active": False, "revokedAt": now, "revokedBy": actor.user_id,
+                                                        "revokeReason": "Reemplazado por un permiso nuevo"}})
+    await db["submission_passes"].insert_many([{"studentUserId": o, "until": until, "reason": body.reason.strip(), "active": True,
+                                                "createdBy": actor.user_id, "createdAt": now} for o in oids])
+    await audit(actor, request, "SUBMISSION_PASS_GRANTED", metadata={"estudiantes": len(oids), "hasta": limits.to_local(until),
+                                                                      "motivo": body.reason.strip()})
+    return await list_passes(actor)
+
+
+@router.post("/submission-passes/{id_}/revoke")
+async def revoke_pass(id_: str, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    res = await get_database()["submission_passes"].update_one(
+        {"_id": parse_object_id(id_), "active": True},
+        {"$set": {"active": False, "revokedAt": utcnow(), "revokedBy": actor.user_id, "revokeReason": "Quitado por el SUPERADMIN"}})
+    if not res.modified_count:
+        raise NotFound("Permiso no encontrado o ya quitado")
+    await audit(actor, request, "SUBMISSION_PASS_REVOKED", metadata={"id": id_})
+    return await list_passes(actor)

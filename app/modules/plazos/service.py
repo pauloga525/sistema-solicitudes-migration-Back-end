@@ -58,7 +58,7 @@ class PlazosService:
             return None
         return {"anioLectivo": {"name": ""}, "trimestre": {"name": p.get("trimestre") or ""},
                 "aporte": {"name": "Periodo de solicitudes", "startDate": p["startDate"], "endDate": p["endDate"]},
-                "periodKey": p["key"], "label": p["label"]}
+                "periodKey": p["key"], "label": p["label"], "countEnd": p.get("countEnd")}
 
     async def get_cupo_info(self, student_dni: str, course: str, request_type: str) -> dict[str, Any]:
         """Cupo de materias del alumno en el aporte actual (cuenta materias, no documentos)."""
@@ -70,7 +70,8 @@ class PlazosService:
         limite = (await quotas.quota_for(course))["materias"] + await quotas.student_extra(
             student_dni, request_type, aporte_actual.get("periodKey"))
         aporte = aporte_actual["aporte"]
-        docs = await self.requests.find_for_quota(student_dni, request_type, aporte["startDate"], aporte["endDate"])
+        docs = await self.requests.find_for_quota(student_dni, request_type, aporte["startDate"],
+                                                  aporte_actual.get("countEnd") or aporte["endDate"])
         consumido = 0
         for r in docs:
             payload = r.get("payload")

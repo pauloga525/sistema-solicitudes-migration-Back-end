@@ -646,3 +646,46 @@ def test_superadmin_corrige_datos_de_estudiante_y_representante(client, superadm
     b = register_student(client, dni="0912345675", name="Pedro Luis Perez Lopez", rep_dni="0102030400", ip="10.0.0.7")
     r = superadmin.patch(f"/superadmin/representatives/{rep_id}", json={"cedula": "0102030400"})
     assert r.status_code == 409, r.text
+
+
+def test_permiso_especial_solo_a_ciertos_estudiantes(client, superadmin, admin, aporte_activo, mongo):
+    """Con el periodo cerrado, solo los estudiantes elegidos por el SUPERADMIN pueden enviar, hasta la fecha del permiso."""
+    loc = lambda d: d.astimezone(timezone(timedelta(hours=-5))).strftime("%Y-%m-%dT%H:%M")  # noqa: E731
+    now = datetime.now(timezone.utc)
+    con = register_student(client)
+    sin = register_student(client, dni="0109876540", name="Pedro Luis Perez Lopez", ip="10.0.0.9")
+    send = lambda a, subj: a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": a.link_id,  # noqa: E731
+                                                        "payload": {"subjects": [subj]}})
+    # una del periodo abierto (cuenta para el cupo y "una materia por periodo")
+    assert send(con, "Matemática").status_code == 201
+    r = superadmin.put("/system/submission-window", json={"start": loc(now - timedelta(days=5)), "end": loc(now - timedelta(hours=1)),
+                                                          "trimestre": "Primer trimestre"})
+    assert r.status_code == 200
+    assert send(con, "Inglés").json()["code"] == "SUBMISSION_CLOSED"
+    body = {"studentUserIds": [con.user["id"]], "until": loc(now + timedelta(days=2)), "reason": "Estuvo enfermo, certificado médico"}
+    assert admin.post("/superadmin/submission-passes", json=body).status_code == 403
+    assert superadmin.post("/superadmin/submission-passes", json={**body, "until": loc(now - timedelta(hours=1))}).status_code == 400
+    assert superadmin.post("/superadmin/submission-passes", json={**body, "reason": "corto"}).status_code == 400
+    r = superadmin.post("/superadmin/submission-passes", json=body)
+    assert r.status_code == 201 and r.json()[0]["state"] == "vigente" and r.json()[0]["studentName"] == "Maria Jose Perez Lopez"
+    # el formulario le aparece abierto solo a él
+    w = con.get("/system/submission-window").json()
+    assert w["open"] is True and w["state"] == "permiso" and w["passUntil"]
+    assert sin.get("/system/submission-window").json()["open"] is False
+    assert client.get("/system/submission-window").json()["open"] is False
+    r = send(con, "Inglés")
+    assert r.status_code == 201, r.text
+    assert send(sin, "Inglés").json()["code"] == "SUBMISSION_CLOSED"
+    # siguen las demás reglas del periodo: la misma materia no se repite y cuenta para el cupo
+    assert con.get("/me/requests/quota").json()["consumido"] == 2
+    # quitar el permiso lo cierra de nuevo
+    pid = superadmin.get("/superadmin/submission-passes").json()[0]["id"]
+    assert superadmin.post(f"/superadmin/submission-passes/{pid}/revoke").status_code == 200
+    assert send(con, "Computación").json()["code"] == "SUBMISSION_CLOSED"
+    assert superadmin.get("/superadmin/submission-passes").json()[0]["state"] == "revocado"
+    assert mongo.user_events.count_documents({"eventType": {"$in": ["SUBMISSION_PASS_GRANTED", "SUBMISSION_PASS_REVOKED"]}}) == 2
+    # permiso vencido no sirve
+    superadmin.post("/superadmin/submission-passes", json=body)
+    mongo.submission_passes.update_many({"active": True}, {"$set": {"until": now - timedelta(minutes=1)}})
+    assert send(con, "Computación").json()["code"] == "SUBMISSION_CLOSED"
+    assert superadmin.get("/superadmin/submission-passes").json()[0]["state"] == "vencido"

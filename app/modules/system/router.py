@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.core.dependencies import AuthUser, client_ip, require_superadmin
+from app.core.dependencies import AuthUser, client_ip, optional_user, require_superadmin
 from app.core.exceptions import BadRequest
 from app.modules.audit.service import log_user_event
 from app.modules.system import submission_window as sw
@@ -30,10 +30,10 @@ async def health():
 
 
 @router.get("/system/submission-window")
-async def submission_window():
-    """Estado del envío de solicitudes (público: lo usa el formulario del estudiante)."""
-    w = await sw.get_window()
-    return {k: w[k] for k in ("configured", "open", "state", "start", "end", "message", "trimestre")}
+async def submission_window(user: AuthUser | None = Depends(optional_user)):
+    """Estado del envío (público: lo usa el formulario). A un estudiante con permiso especial le sale abierto."""
+    w = await sw.window_for_user(user.oid) if user and user.role == "STUDENT" else await sw.get_window()
+    return {k: w[k] for k in ("configured", "open", "state", "start", "end", "message", "trimestre", "passUntil")}
 
 
 class WindowIn(BaseModel):
