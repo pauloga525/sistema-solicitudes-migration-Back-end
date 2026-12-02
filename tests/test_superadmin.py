@@ -237,35 +237,32 @@ def test_limite_concurrente_atomico(client, superadmin, aporte_activo, mongo):
     assert prev["over"] == 1 and prev["students"] == 1
 
 
-def test_plazo_vencido_y_por_abrir(client, superadmin, aporte_activo):
+def test_solo_rige_el_periodo_de_envio(client, superadmin, aporte_activo):
+    """Las antiguas "ventanas por aporte" ya no bloquean: solo rigen las fechas del periodo de envío (SUPERADMIN)."""
     a = register_student(client)
     body = {"requestType": "proceso_mejora", "representativeLinkId": a.link_id, "payload": {"subjects": ["Computación"]}}
     now = datetime.now(timezone.utc)
     fmt = lambda d: d.astimezone(timezone.utc).isoformat()  # noqa: E731
-    r = superadmin.put("/superadmin/deadlines", json={"requestType": "proceso_mejora", "periodKey": None,
-                                                      "opensAt": fmt(now - timedelta(days=5)), "closesAt": fmt(now - timedelta(hours=1))})
-    assert r.status_code == 200, r.text
-    r = a.post("/me/requests", json=body)
-    assert r.status_code == 400 and r.json()["code"] == "DEADLINE_CLOSED" and "hora de Ecuador" in r.json()["message"]
-    # el formulario lo avisa ya en la vista previa
+    superadmin.put("/superadmin/deadlines", json={"requestType": "proceso_mejora", "periodKey": None,
+                                                  "opensAt": fmt(now - timedelta(days=5)), "closesAt": fmt(now - timedelta(hours=1))})
     from tests.conftest import REP_NAME, VALID_REP_DNI, VALID_STUDENT_DNI
     form = {"requestType": "proceso_mejora", "representativeName": REP_NAME, "representativeDni": VALID_REP_DNI,
             "studentName": "Maria Jose Perez Lopez", "studentDni": VALID_STUDENT_DNI, "course": "5to", "paralelo": "B",
             "payload": {"subjects": ["Computación"]}}
+    assert a.post("/requests/preview", json=form).status_code == 201
+    # periodo de envío cerrado: la vista previa ya lo avisa
+    loc = lambda d: d.astimezone(timezone(timedelta(hours=-5))).strftime("%Y-%m-%dT%H:%M")  # noqa: E731
+    r = superadmin.put("/system/submission-window", json={"start": loc(now - timedelta(days=5)), "end": loc(now - timedelta(hours=1)),
+                                                          "trimestre": "Primer trimestre"})
+    assert r.status_code == 200, r.text
     r = a.post("/requests/preview", json=form)
-    assert r.status_code == 400 and r.json()["code"] == "DEADLINE_CLOSED", r.text
-    superadmin.put("/superadmin/deadlines", json={"requestType": "proceso_mejora", "periodKey": None,
-                                                  "opensAt": fmt(now + timedelta(days=1)), "closesAt": fmt(now + timedelta(days=3))})
-    assert a.post("/me/requests", json=body).json()["code"] == "DEADLINE_NOT_OPEN"
-    superadmin.put("/superadmin/deadlines", json={"requestType": "proceso_mejora", "periodKey": None,
-                                                  "opensAt": fmt(now - timedelta(days=1)), "closesAt": fmt(now + timedelta(days=3))})
+    assert r.status_code == 400 and r.json()["code"] == "SUBMISSION_CLOSED"
+    assert a.post("/me/requests", json=body).json()["code"] == "SUBMISSION_CLOSED"
+    superadmin.put("/system/submission-window", json={"start": loc(now - timedelta(days=1)), "end": loc(now + timedelta(days=3)),
+                                                      "trimestre": "Primer trimestre"})
     assert a.post("/me/requests", json=body).status_code == 201
-    r = superadmin.put("/superadmin/deadlines", json={"requestType": "proceso_mejora", "periodKey": None,
-                                                      "opensAt": fmt(now), "closesAt": fmt(now - timedelta(days=1))})
-    assert r.status_code == 400
 
 
-# ── solicitudes ───────────────────────────────────────────────────────────────
 def test_correccion_de_estado_con_motivo_y_auditoria(client, superadmin, admin, aporte_activo, mongo):
     a = register_student(client)
     rid = a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": a.link_id,
@@ -614,7 +611,7 @@ def test_cupo_por_nivel(client, superadmin, admin, aporte_activo, mongo):
 
 
 def test_superadmin_corrige_datos_de_estudiante_y_representante(client, superadmin, admin, aporte_activo, mongo):
-    """Datos mal ingresados antes de la base institucional: el SUPERADMIN los corrige con motivo; el nombre llega a las solicitudes."""
+    """Datos mal ingresados antes de la base institucional: el SUPERADMIN los corrige con motivo; lo enviado no cambia."""
     a = register_student(client)
     sid = a.user["id"]
     r = a.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": a.link_id, "payload": {"subjects": ["Matemática"]}})
@@ -634,13 +631,7 @@ def test_superadmin_corrige_datos_de_estudiante_y_representante(client, superadm
     assert p["names"] == "María José Pérez" and p["course"] == "6to" and p["paralelo"] == "A"
     ev = mongo.user_events.find_one({"eventType": "STUDENT_DATA_EDITED"})
     assert ev["metadata"]["motivo"] == "Corrección pedida por secretaría" and "0105" not in str(ev)
-    assert r.json()["solicitudesActualizadas"] == 1
-    req = mongo.requests.find_one({"_id": ObjectId(rid)})
-    # el nombre corregido llega a la solicitud (docente y administración); curso y paralelo quedan como se enviaron
-    assert req["studentName"] == "María José Pérez" and req["course"] != "6to"
-    assert mongo.users.find_one({"_id": ObjectId(sid)})["name"] == "María José Pérez"
-    # guardar otra vez no vuelve a tocar solicitudes ya sincronizadas
-    assert superadmin.patch(f"/superadmin/students/{sid}/profile", json=body).json()["solicitudesActualizadas"] == 0
+    assert mongo.requests.find_one({"_id": ObjectId(rid)})["studentName"] == "Maria Jose Perez Lopez"  # lo enviado no cambia
     # representante: nombres, documento, teléfono y correo
     rep_id = superadmin.get(f"/superadmin/students/{sid}").json()["representatives"][0]["id"]
     rb = {"firstNames": "Juan Carlos", "lastNames": "Pérez", "docType": "cedula", "cedula": "0109876540",

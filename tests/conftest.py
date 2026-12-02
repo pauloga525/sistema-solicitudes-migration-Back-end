@@ -232,6 +232,17 @@ def aporte_activo(client, auth):
                             "aportes": [{"name": "Aporte test", "startDate": f"{y - 1}-01-01", "endDate": f"{y + 1}-12-31"}]}]}
     r = client.post("/plazos", headers=auth, json=body)
     assert r.status_code == 201, r.text
+    # El envío lo rige el periodo que define el SUPERADMIN (desde / hasta).
+    from datetime import datetime, timedelta, timezone
+
+    from pymongo import MongoClient
+
+    from app.modules.system.service import SETTINGS_ID, reset_settings_cache
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    MongoClient(MONGO_HOST)[TEST_DB]["system_settings"].update_one(
+        {"_id": SETTINGS_ID}, {"$set": {"submissionStart": now - timedelta(days=30), "submissionEnd": now + timedelta(days=60),
+                                        "submissionTrimestre": "Primer trimestre"}}, upsert=True)
+    reset_settings_cache()
     return r.json()
 
 

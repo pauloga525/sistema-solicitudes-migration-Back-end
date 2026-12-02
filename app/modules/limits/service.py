@@ -24,7 +24,7 @@ from app.shared.utilities.dates import utcnow
 TZ = ZoneInfo("America/Guayaquil")
 LOCK_TTL = timedelta(seconds=30)
 SCOPES = ("aporte", "day", "week")
-SCOPE_LABELS = {"aporte": "por aporte", "day": "por día", "week": "por semana"}
+SCOPE_LABELS = {"aporte": "por periodo", "day": "por día", "week": "por semana"}
 COUNTED_STATUSES_EXCLUDED = ["rechazado", "cancelado"]
 
 
@@ -57,7 +57,8 @@ def aporte_key(anio_id: Any, trimestre: str, aporte: str) -> str:
     return f"{anio_id}|{trimestre}|{aporte}"
 
 
-async def list_periods() -> list[dict[str, Any]]:
+async def calendar_periods() -> list[dict[str, Any]]:
+    """Aportes del calendario académico anterior. Solo sirve para el comprobante de solicitudes antiguas."""
     now = utcnow()
     out = []
     async for anio in get_database()["aniolectivos"].find({}).sort("startDate", -1):
@@ -71,17 +72,31 @@ async def list_periods() -> list[dict[str, Any]]:
 
 
 async def current_period(at: datetime | None = None) -> dict[str, Any] | None:
-    at = at or utcnow()
-    for p in await list_periods():
-        if p["startDate"] <= at <= p["endDate"]:
-            return p
-    return None
+    """El periodo es la ventana de envío que define el SUPERADMIN (desde / hasta). Ya no se usa el calendario de
+    aportes y trimestres. Cupo, una materia por periodo y excepciones se cuentan dentro de estas fechas."""
+    from app.modules.system.service import get_settings_doc
+    s = await get_settings_doc()
+    start, end = s.get("submissionStart"), s.get("submissionEnd")
+    if not (start and end):
+        return None
+    start, end = _utc(start), _utc(end)
+    now = at or utcnow()
+    return {"key": f"ventana:{start.strftime('%Y%m%d%H%M')}", "startDate": start, "endDate": end,
+            "trimestre": s.get("submissionTrimestre"), "anio": "Periodo de envío",
+            "aporte": f"del {fmt_local(start)} al {fmt_local(end)}",
+            "label": f"del {fmt_local(start)} al {fmt_local(end)}", "isCurrent": start <= now <= end}
+
+
+async def list_periods() -> list[dict[str, Any]]:
+    p = await current_period()
+    return [p] if p else []
 
 
 async def period_for_request(request: dict[str, Any]) -> dict[str, Any] | None:
-    """Aporte de una solicitud: el registrado al crearla, el que cubría su fecha de creación o,
-    si aún no existe (vista previa), el vigente."""
-    periods = await list_periods()
+    """Trimestre del comprobante: el guardado en la solicitud al crearla; para las antiguas, el del calendario anterior."""
+    if request.get("trimestre"):
+        return {"trimestre": request["trimestre"]}
+    periods = await calendar_periods()
     key = request.get("periodKey")
     if key:
         found = next((p for p in periods if p["key"] == key), None)
@@ -89,14 +104,16 @@ async def period_for_request(request: dict[str, Any]) -> dict[str, Any] | None:
             return found
     created = request.get("createdAt")
     at = _utc(created) if isinstance(created, datetime) else utcnow()
-    return next((p for p in periods if p["startDate"] <= at <= p["endDate"]), None)
+    found = next((p for p in periods if p["startDate"] <= at <= p["endDate"]), None)
+    if found:
+        return found
+    cur = await current_period()
+    return cur if cur and cur.get("trimestre") else None
 
 
-def trimester_range(period: dict[str, Any], periods: list[dict[str, Any]]) -> tuple[datetime, datetime]:
-    """Inicio y fin del trimestre al que pertenece un aporte (desde el primer aporte hasta el último)."""
-    anio, tri = period["key"].split("|")[:2]
-    same = [p for p in periods if p["key"].split("|")[:2] == [anio, tri]]
-    return min(p["startDate"] for p in same), max(p["endDate"] for p in same)
+def trimester_range(period: dict[str, Any], periods: list[dict[str, Any]] | None = None) -> tuple[datetime, datetime]:
+    """Rango en el que una materia se pide una sola vez: el periodo de envío completo."""
+    return period["startDate"], period["endDate"]
 
 
 async def subjects_used_in_trimester(student_dni: str, request_type: str, period: dict[str, Any] | None) -> set[str]:
@@ -104,7 +121,7 @@ async def subjects_used_in_trimester(student_dni: str, request_type: str, period
     Las activas (pendiente, en revisión) ya las frena la regla original de duplicados (409); las rechazadas no cuentan."""
     if not period:
         return set()
-    start, end = trimester_range(period, await list_periods())
+    start, end = trimester_range(period)
     used: set[str] = set()
     async for r in get_database()["requests"].find(
             {"studentDni": student_dni, "requestType": request_type, "status": {"$in": ["aprobado", "cancelado"]},
@@ -200,7 +217,7 @@ async def _group_request_limit(student_dni: str, student_user_id: ObjectId | Non
     allowed = (await quotas.quota_for(course))["solicitudes"] + await exception_extra(student_user_id, request_type, key)
     used = await count_in_window(student_dni, request_type, start, end)
     g = quotas.GROUPS[quotas.group_of(course)]
-    return {"left": max(0, allowed - used), "max": allowed, "scope": "aporte", "scopeLabel": f"por aporte en {g['label']}"}
+    return {"left": max(0, allowed - used), "max": allowed, "scope": "aporte", "scopeLabel": f"por periodo en {g['label']}"}
 
 
 async def assert_within_limits(student_dni: str, student_user_id: ObjectId | None, request_type: str,

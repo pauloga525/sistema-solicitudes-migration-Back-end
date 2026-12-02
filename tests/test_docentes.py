@@ -516,8 +516,11 @@ def test_cierre_de_envios_no_bloquea_al_personal(client, superadmin, admin, goog
     st = register_student(client)
     body = {"requestType": "proceso_mejora", "representativeLinkId": st.link_id, "payload": {"subjects": ["Matemática"]}}
     rid = st.post("/me/requests", json=body).json()["_id"]
-    # la administración cierra el envío (fechas ya pasadas)
-    r = admin.put("/system/submission-window", json={"start": "2026-01-01T00:00", "end": "2026-01-02T00:00"})
+    # el SUPERADMIN cierra el envío (fechas ya pasadas); el ADMIN ya no puede cambiarlas
+    assert admin.put("/system/submission-window", json={"start": "2026-01-01T00:00", "end": "2026-01-02T00:00",
+                                                        "trimestre": "Primer trimestre"}).status_code == 403
+    r = superadmin.put("/system/submission-window", json={"start": "2026-01-01T00:00", "end": "2026-01-02T00:00",
+                                                          "trimestre": "Primer trimestre"})
     assert r.status_code == 200, r.text
     assert st.post("/me/requests", json={**body, "payload": {"subjects": ["Inglés"]}}).status_code == 400
     # el estudiante sigue entrando y viendo sus solicitudes

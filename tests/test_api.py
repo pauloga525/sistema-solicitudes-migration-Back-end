@@ -113,9 +113,10 @@ def test_seed_en_produccion_sin_password(mongo):
 
 
 # ── creación de solicitudes ─────────────────────────────────────────────────
-def test_sin_aporte_activo_bloquea(client, student):
+def test_sin_periodo_de_envio_bloquea(client, student):
+    """Sin fechas de envío definidas por el SUPERADMIN no se puede enviar (ya no hay calendario de aportes)."""
     r = student.post("/requests", json=make_request())
-    assert r.status_code == 400 and r.json()["message"] == "No hay un periodo de aportes activo actualmente."
+    assert r.status_code == 400 and r.json()["code"] == "SUBMISSION_CLOSED" and "no definió" in r.json()["message"]
     assert client.get("/plazos/aporte-actual").content == b""
 
 
@@ -130,7 +131,7 @@ def test_crear_valida(client, student, aporte_activo, mongo):
     assert list(doc.keys()) == ["_id", "requestNumber", "requestType", "status", "representativeName", "representativeDni",
                                 "studentName", "studentDni", "course", "paralelo", "campus", "payload", "pdfAccessToken",
                                 # campos aditivos (decisión C7): dueño, responsable, periodo y plazo de atención
-                                "studentUserId", "assignedTo", "periodKey", "dueAt",
+                                "studentUserId", "assignedTo", "periodKey", "trimestre", "dueAt",
                                 "createdAt", "updatedAt", "__v"]
     assert isinstance(doc["createdAt"], datetime)
 
@@ -298,7 +299,7 @@ def test_motivo_de_rechazo(client, student, aporte_activo, auth, mongo):
 
 
 # ── PDF ──────────────────────────────────────────────────────────────────────
-def test_pdf_preview(client, student):
+def test_pdf_preview(client, student, aporte_activo):
     r = student.post("/requests/preview", json=make_request())
     assert r.status_code == 201 and r.content[:5] == b"%PDF-"
     assert r.headers["content-disposition"] == 'inline; filename="preview.pdf"'
@@ -320,7 +321,7 @@ def test_pdf_acceso_por_token_y_admin(client, student, aporte_activo, auth):
     assert client.get(f"/requests/{rid}", headers=auth).json()["status"] == "en_revision"
 
 
-def test_pdf_contenido(client, student):
+def test_pdf_contenido(client, student, aporte_activo):
     from pypdf import PdfReader
     r = student.post("/requests/preview", json=make_request(course="9no"))
     text = PdfReader(io.BytesIO(r.content)).pages[0].extract_text()
@@ -400,8 +401,8 @@ def test_plazos_crud_y_nombre_unico(client, auth, mongo):
 
 
 def test_aporte_actual(client, aporte_activo):
-    r = client.get("/plazos/aporte-actual").json()
-    assert r["aporte"]["name"] == "Aporte test" and r["trimestre"]["name"] == "T" and r["anioLectivo"]["name"] == "Año test"
+    r = client.get("/plazos/aporte-actual").json()  # ahora es el periodo de envío del SUPERADMIN
+    assert r["aporte"]["name"] == "Periodo de solicitudes" and r["trimestre"]["name"] == "Primer trimestre"
 
 
 # ── padrón ──────────────────────────────────────────────────────────────────

@@ -164,11 +164,13 @@ def test_pdf_usa_el_trimestre_activo(client, auth, superadmin):
     assert trimestre_label("Primer trimestre") == "Primer Trimestre"
     assert trimestre_label("Segundo") == "Segundo Trimestre"
     assert trimestre_label(None) == "Tercer Trimestre"  # sin calendario: texto original
-    y = date.today().year
-    body = {"name": "Año PDF", "startDate": f"{y - 1}-01-01", "endDate": f"{y + 1}-12-31",
-            "trimestres": [{"name": "Primer trimestre", "startDate": f"{y - 1}-01-01", "endDate": f"{y + 1}-12-31",
-                            "aportes": [{"name": "Aporte 1", "startDate": f"{y - 1}-01-01", "endDate": f"{y + 1}-12-31"}]}]}
-    assert client.post("/plazos", headers=auth, json=body).status_code == 201
+    # El trimestre del comprobante lo indica el SUPERADMIN junto con las fechas de envío.
+    from datetime import datetime, timedelta
+    f = lambda d: d.strftime("%Y-%m-%dT%H:%M")  # noqa: E731
+    now = datetime.now()
+    r = superadmin.put("/system/submission-window", json={"start": f(now - timedelta(days=1)), "end": f(now + timedelta(days=3)),
+                                                          "trimestre": "Primer trimestre"})
+    assert r.status_code == 200, r.text
     a = register_student(client)
     r = a.post("/me/requests/preview", json={"requestType": "proceso_mejora", "representativeLinkId": a.link_id,
                                              "payload": {"subjects": ["Matemática"]}})

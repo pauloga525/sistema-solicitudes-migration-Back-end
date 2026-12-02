@@ -84,17 +84,18 @@ async def create_request(svc: RequestsService, dto: CreateRequestDTO, user: Auth
     now = utcnow()
     period = await limits.current_period(now)
     async with limits.student_lock(dto.studentDni, dto.requestType):
-        await limits.assert_within_deadline(dto.requestType, period, now)
         await limits.assert_within_limits(dto.studentDni, user.oid, dto.requestType, period, now, course=dto.course)
         # Una vez por materia y por trimestre (también si no se presentó o si la canceló).
         used = await limits.subjects_used_in_trimester(dto.studentDni, dto.requestType, period)
         repeated = [s for s in dto.payload["subjects"] if s in used]
         if repeated:
-            raise AppError(400, f"Ya solicitaste la evaluación de mejora de {', '.join(repeated)} en el "
-                                f"{period['trimestre'] if period else 'trimestre'}. Solo se permite una vez por materia en cada "
-                                "trimestre; podrás volver a pedirla en el siguiente.", code="SUBJECT_USED_IN_TRIMESTER")
+            raise AppError(400, f"Ya solicitaste la evaluación de mejora de {', '.join(repeated)} en este periodo. "
+                                "Solo se permite una vez por materia en cada periodo de envío; podrás volver a pedirla en el siguiente.",
+                           code="SUBJECT_USED_IN_TRIMESTER")
         extra: dict[str, Any] = {"studentUserId": user.oid, "assignedTo": None,
-                                 "periodKey": period["key"] if period else None}
+                                 "periodKey": period["key"] if period else None,
+                                 # Trimestre del comprobante, fijado al crearla (no cambia si luego cambian las fechas).
+                                 "trimestre": period.get("trimestre") if period else None}
         from app.database.connection import get_database
         if (await get_database()["users"].find_one({"_id": user.oid}, {"testAccount": 1}) or {}).get("testAccount"):
             extra["isTest"] = True  # cuenta de prueba: puede pedir la materia de prueba; la solicitud queda marcada

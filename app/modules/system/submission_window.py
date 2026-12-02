@@ -1,7 +1,7 @@
-"""Activación del sistema: fechas entre las que se pueden enviar solicitudes (lo define el administrador).
+"""Periodo de envío: desde y hasta cuándo los estudiantes pueden enviar solicitudes (lo define el SUPERADMIN).
 
-Sin fechas configuradas el envío no se restringe (comportamiento anterior). Las demás reglas siguen
-aplicando: aporte activo del calendario, plazos y límites.
+Es la única fecha que rige el envío (ya no hay calendario de aportes ni ventanas por aporte). Sin fechas
+definidas no se puede enviar. El cupo por nivel y "una materia por periodo" se cuentan dentro de estas fechas.
 """
 from __future__ import annotations
 
@@ -19,12 +19,13 @@ async def get_window(now: datetime | None = None) -> dict[str, Any]:
     start, end = s.get("submissionStart"), s.get("submissionEnd")
     now = now or utcnow()
     configured = bool(start and end)
-    is_open = (not configured) or (_utc(start) <= now <= _utc(end))
+    is_open = configured and (_utc(start) <= now <= _utc(end))
     state = "sin_fechas" if not configured else ("abierto" if is_open else ("proximo" if now < _utc(start) else "cerrado"))
     return {"configured": configured, "open": is_open, "state": state,
             "start": to_local(start) if start else None, "end": to_local(end) if end else None,
-            "message": None if is_open else closed_message(start, end, now),
-            "updatedAt": s.get("submissionUpdatedAt")}
+            "message": None if is_open else (closed_message(start, end, now) if configured else
+                                             "La institución todavía no definió las fechas para enviar solicitudes."),
+            "trimestre": s.get("submissionTrimestre"), "updatedAt": s.get("submissionUpdatedAt")}
 
 
 def closed_message(start: datetime, end: datetime, now: datetime) -> str:
@@ -40,7 +41,7 @@ async def assert_open() -> None:
         raise AppError(400, w["message"], code="SUBMISSION_CLOSED")
 
 
-async def set_window(start: datetime | None, end: datetime | None, actor_id: str) -> dict[str, Any]:
-    await update_settings({"submissionStart": start, "submissionEnd": end, "submissionUpdatedAt": utcnow(),
-                           "submissionUpdatedBy": actor_id})
+async def set_window(start: datetime | None, end: datetime | None, actor_id: str, trimestre: str | None = None) -> dict[str, Any]:
+    await update_settings({"submissionStart": start, "submissionEnd": end, "submissionTrimestre": trimestre,
+                           "submissionUpdatedAt": utcnow(), "submissionUpdatedBy": actor_id})
     return await get_window()

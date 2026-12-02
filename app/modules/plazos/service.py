@@ -51,28 +51,24 @@ class PlazosService:
         return deleted
 
     async def find_aporte_actual(self, date: datetime | None = None) -> dict[str, Any] | None:
-        """El aporte cuya ventana [startDate, endDate] contiene la fecha (inclusive)."""
-        date = date or datetime.now(timezone.utc)
-        for anio in await self.anios.find_covering(date):
-            for trimestre in anio.get("trimestres", []):
-                if _utc(trimestre["startDate"]) > date or _utc(trimestre["endDate"]) < date:
-                    continue
-                for aporte in trimestre.get("aportes", []):
-                    if _utc(aporte["startDate"]) <= date <= _utc(aporte["endDate"]):
-                        return {"anioLectivo": anio, "trimestre": trimestre, "aporte": aporte}
-        return None
+        """Periodo de envío vigente (las fechas que define el SUPERADMIN), con la forma del "aporte actual" original."""
+        from app.modules.limits.service import current_period
+        p = await current_period(date)
+        if not p:
+            return None
+        return {"anioLectivo": {"name": ""}, "trimestre": {"name": p.get("trimestre") or ""},
+                "aporte": {"name": "Periodo de solicitudes", "startDate": p["startDate"], "endDate": p["endDate"]},
+                "periodKey": p["key"], "label": p["label"]}
 
     async def get_cupo_info(self, student_dni: str, course: str, request_type: str) -> dict[str, Any]:
         """Cupo de materias del alumno en el aporte actual (cuenta materias, no documentos)."""
         aporte_actual = await self.find_aporte_actual()
         if aporte_actual is None:
-            raise BadRequest("No hay un periodo de aportes activo actualmente.")
+            raise BadRequest("La institución todavía no definió el periodo de envío de solicitudes.")
         # Materias por aporte según el nivel (Escuela, Colegio, Bachillerato; lo configura el SUPERADMIN) + excepción.
         from app.modules.limits import quotas
-        from app.modules.limits.service import current_period
-        period = await current_period()
         limite = (await quotas.quota_for(course))["materias"] + await quotas.student_extra(
-            student_dni, request_type, period["key"] if period else None)
+            student_dni, request_type, aporte_actual.get("periodKey"))
         aporte = aporte_actual["aporte"]
         docs = await self.requests.find_for_quota(student_dni, request_type, aporte["startDate"], aporte["endDate"])
         consumido = 0

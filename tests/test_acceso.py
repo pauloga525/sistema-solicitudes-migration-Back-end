@@ -108,22 +108,23 @@ def _fmt(d: datetime) -> str:
     return d.strftime("%Y-%m-%dT%H:%M")
 
 
-def test_fechas_de_envio(client, auth, aporte_activo, mongo):
+def test_fechas_de_envio(client, auth, superadmin, aporte_activo, mongo):
+    """Un solo periodo de envío (desde / hasta + trimestre del comprobante) que define solo el SUPERADMIN."""
     from app.modules.system.service import reset_settings_cache
-    assert client.get("/system/submission-window").json()["state"] == "sin_fechas"
     st = register_student(client)
     body = {"requestType": "proceso_mejora", "representativeLinkId": st.link_id, "payload": {"subjects": ["Matemática"]}}
     now = datetime.now()
+    ok = lambda a, b: {"start": _fmt(a), "end": _fmt(b), "trimestre": "Segundo trimestre"}  # noqa: E731
+    # solo el SUPERADMIN
+    assert client.put("/system/submission-window", headers=auth, json=ok(now, now + timedelta(days=1))).status_code == 403
+    assert st.put("/system/submission-window", json=ok(now, now + timedelta(days=1))).status_code == 403
     # validaciones
-    r = client.put("/system/submission-window", headers=auth, json={"start": _fmt(now), "end": None})
-    assert r.status_code == 400
-    r = client.put("/system/submission-window", headers=auth, json={"start": _fmt(now), "end": _fmt(now - timedelta(days=1))})
+    assert superadmin.put("/system/submission-window", json={"start": _fmt(now), "end": None, "trimestre": "Primer trimestre"}).status_code == 400
+    r = superadmin.put("/system/submission-window", json=ok(now, now - timedelta(days=1)))
     assert r.status_code == 400 and "posterior" in r.json()["message"]
-    assert client.put("/system/submission-window", json={"start": None, "end": None}).status_code in (401, 403)
-    assert st.put("/system/submission-window", json={"start": None, "end": None}).status_code == 403
+    assert superadmin.put("/system/submission-window", json={**ok(now, now + timedelta(days=1)), "trimestre": "Cuarto"}).status_code == 400
     # ya cerrado
-    r = client.put("/system/submission-window", headers=auth,
-                   json={"start": _fmt(now - timedelta(days=10)), "end": _fmt(now - timedelta(days=1))})
+    r = superadmin.put("/system/submission-window", json=ok(now - timedelta(days=10), now - timedelta(days=1)))
     assert r.status_code == 200 and r.json()["state"] == "cerrado"
     w = client.get("/system/submission-window").json()
     assert w["open"] is False and "cerrado" in w["message"]
@@ -131,21 +132,22 @@ def test_fechas_de_envio(client, auth, aporte_activo, mongo):
     assert r.status_code == 400 and r.json()["code"] == "SUBMISSION_CLOSED"
     assert st.post("/me/requests/preview", json=body).status_code == 400
     # todavía no abre
-    client.put("/system/submission-window", headers=auth,
-               json={"start": _fmt(now + timedelta(days=1)), "end": _fmt(now + timedelta(days=5))})
+    superadmin.put("/system/submission-window", json=ok(now + timedelta(days=1), now + timedelta(days=5)))
     assert "todavía no" in client.get("/system/submission-window").json()["message"]
     assert st.post("/me/requests", json=body).status_code == 400
-    # abierto
-    client.put("/system/submission-window", headers=auth,
-               json={"start": _fmt(now - timedelta(days=1)), "end": _fmt(now + timedelta(days=5))})
-    assert client.get("/system/submission-window").json()["open"] is True
-    assert st.post("/me/requests", json=body).status_code == 201
+    # abierto: se envía y la solicitud guarda el trimestre del comprobante
+    superadmin.put("/system/submission-window", json=ok(now - timedelta(days=1), now + timedelta(days=5)))
+    w = client.get("/system/submission-window").json()
+    assert w["open"] is True and w["trimestre"] == "Segundo trimestre"
+    r = st.post("/me/requests", json=body)
+    assert r.status_code == 201
+    assert mongo.requests.find_one({"requestNumber": r.json()["requestNumber"]})["trimestre"] == "Segundo trimestre"
     assert mongo.user_events.count_documents({"eventType": "SUBMISSION_WINDOW_UPDATED"}) == 3
-    # sin fechas: sin restricción
-    client.put("/system/submission-window", headers=auth, json={"start": None, "end": None})
-    assert client.get("/system/submission-window").json()["state"] == "sin_fechas"
+    # sin fechas definidas: no se puede enviar
     mongo.system_settings.update_many({}, {"$unset": {"submissionStart": "", "submissionEnd": ""}})
     reset_settings_cache()
+    w = client.get("/system/submission-window").json()
+    assert w["state"] == "sin_fechas" and w["open"] is False and "todavía no definió" in w["message"]
 
 
 def test_estudiante_y_representante_con_pasaporte(client, aporte_activo, mongo):

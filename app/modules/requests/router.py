@@ -105,9 +105,6 @@ async def preview(request: Request, body=Depends(json_body), pdf: PdfService = D
     from app.modules.system.submission_window import assert_open
     await assert_open()
     dto, extra = await _student_dto(user, body)
-    # El plazo del tipo de solicitud se avisa ya en la vista previa, no recién al enviar.
-    from app.modules.limits import service as limits
-    await limits.assert_within_deadline(dto.requestType, await limits.current_period())
     return Response(content=await pdf.generate_preview_pdf(dto, extra), status_code=201, media_type="application/pdf",
                     headers={"Content-Disposition": 'inline; filename="preview.pdf"'})
 
