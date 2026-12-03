@@ -104,6 +104,14 @@ class RequestsService:
 
     # ── consultas ───────────────────────────────────────────────────────────
     async def find_all(self, filters: FilterRequestsDTO) -> dict[str, Any]:
+        query = self.filter_query(filters)
+        page, page_size = filters.page, filters.pageSize
+        data, total = await self.requests.find_page(query, page, page_size)
+        return {"data": data, "page": page, "pageSize": page_size, "total": total,
+                "totalPages": max(1, -(-total // page_size))}
+
+    @staticmethod
+    def filter_query(filters: FilterRequestsDTO) -> dict[str, Any]:
         query: dict[str, Any] = {}
         if filters.status:
             query["status"] = filters.status
@@ -117,10 +125,7 @@ class RequestsService:
             regex = {"$regex": escape_regexp(filters.search), "$options": "i"}
             query["$or"] = [{"studentName": regex}, {"representativeName": regex}, {"requestNumber": regex},
                             {"representativeDni": regex}, {"studentDni": regex}]
-        page, page_size = filters.page, filters.pageSize
-        data, total = await self.requests.find_page(query, page, page_size)
-        return {"data": data, "page": page, "pageSize": page_size, "total": total,
-                "totalPages": max(1, -(-total // page_size))}
+        return query
 
     async def find_by_id_raw(self, id_: str) -> dict[str, Any] | None:
         """Lectura sin efectos secundarios (la usa el control de acceso al PDF)."""

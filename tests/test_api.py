@@ -9,7 +9,7 @@ import pytest
 from bson import ObjectId
 
 from app.modules.curriculum import CURRICULUM_SUBJECTS
-from tests.conftest import OTHER_STUDENT_DNI, VALID_STUDENT_DNI, Actor, make_request
+from tests.conftest import OTHER_STUDENT_DNI, VALID_STUDENT_DNI, Actor, make_request, register_student
 
 FAKE_ID = "0123456789abcdef01234567"
 
@@ -491,3 +491,21 @@ def test_cookies_bloqueadas_mensaje_claro(client):
     """Navegador que bloquea las cookies (celular con el sistema en otro dominio): llega el token pero ninguna cookie."""
     r = client.post("/auth/google", json={"credential": "x" * 40}, headers={"X-CSRF-Token": "a" * 32})
     assert r.status_code == 403 and r.json()["code"] == "AUTH_COOKIES_BLOCKED" and "bloqueando las cookies" in r.json()["message"]
+
+
+def test_exportar_todo_en_una_sola_respuesta(client, admin, aporte_activo, mongo):
+    """El Excel de la bandeja pide todo de una vez (con o sin filtros) y no expone el token del PDF."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    docs = [{**make_request(course="5to" if i % 2 else "6to"), "requestNumber": f"PM-2026-{i:04d}", "status": "aprobado",
+             "campus": "Maria_Auxiliadora", "pdfAccessToken": "x" * 48, "createdAt": now - timedelta(minutes=i), "updatedAt": now, "__v": 0}
+            for i in range(450)]
+    mongo.requests.insert_many(docs)
+    r = admin.get("/requests/export")
+    assert r.status_code == 200 and r.json()["total"] == 450 and len(r.json()["data"]) == 450
+    assert "pdfAccessToken" not in r.text
+    r = admin.get("/requests/export", params={"course": "5to", "page": 3, "pageSize": 5})  # la paginación se ignora
+    assert r.json()["total"] == 225 and all(x["course"] == "5to" for x in r.json()["data"])
+    assert register_student(client).get("/requests/export").status_code == 403
+    assert client.get("/requests/export").status_code == 401
+    assert mongo.user_events.find_one({"eventType": "EXPORT", "metadata.what": "requests_admin"})
