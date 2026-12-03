@@ -156,9 +156,8 @@ async def staff(_: AuthUser = Depends(require_superadmin)):
     return to_json([{"id": str(u["_id"]), "name": u.get("name") or u.get("email") or u.get("username"), "role": u["role"]} for u in rows])
 
 
-@router.get("/export")
-async def export(request: Request, q: dict = Depends(_filters), actor: AuthUser = Depends(require_superadmin)):
-    await enforce_rate_limit("EXPORT", actor.user_id, "Demasiadas exportaciones seguidas. Espera unos minutos.")
+async def build_requests_xlsx(q: dict[str, Any]) -> tuple[bytes, int]:
+    """Excel de solicitudes (mismo archivo para el SUPERADMIN y el ADMIN). Cada celda se arma como texto."""
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -192,10 +191,21 @@ async def export(request: Request, q: dict = Depends(_filters), actor: AuthUser 
     ws.auto_filter.ref = ws.dimensions
     buf = io.BytesIO()
     wb.save(buf)
-    await audit(actor, request, "EXPORT", metadata={"what": "requests", "rows": len(rows)})
+    return buf.getvalue(), len(rows)
+
+
+def xlsx_response(content: bytes) -> Response:
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
-    return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="solicitudes-{stamp}.xlsx"'})
+
+
+@router.get("/export")
+async def export(request: Request, q: dict = Depends(_filters), actor: AuthUser = Depends(require_superadmin)):
+    await enforce_rate_limit("EXPORT", actor.user_id, "Demasiadas exportaciones seguidas. Espera unos minutos.")
+    content, n = await build_requests_xlsx(q)
+    await audit(actor, request, "EXPORT", metadata={"what": "requests", "rows": n})
+    return xlsx_response(content)
 
 
 async def _get(id_: str) -> dict[str, Any]:

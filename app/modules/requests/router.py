@@ -130,30 +130,21 @@ async def find_all(request: Request, svc: RequestsService = Depends(service)):
     return to_json(result)
 
 
-EXPORT_MAX = 20000
-
-
 @router.get("/export", dependencies=[Depends(Throttle("RequestsController.export", 20))])
 async def export_all(request: Request, svc: RequestsService = Depends(service)):
-    """Todas las solicitudes que coinciden con los filtros, en UNA sola respuesta (para el Excel de la bandeja).
-    Antes el navegador pedía página por página y una ráfaga de peticiones podía cortarse en el servidor."""
+    """Excel de la bandeja del ADMIN: el mismo archivo que el del SUPERADMIN, generado en el servidor y descargado
+    en una sola petición. Sin filtros trae todas; con filtros (estado, curso, paralelo, materia, búsqueda), las que coinciden."""
     user = await require_admin(request)
-    from app.core.exceptions import BadRequest
     from app.modules.audit.service import log_user_event
+    from app.modules.superadmin.requests import build_requests_xlsx, xlsx_response
     from app.modules.system.service import enforce_rate_limit
     await enforce_rate_limit("EXPORT", user.user_id, "Demasiadas exportaciones seguidas. Espera unos minutos.")
     params = {k: v for k, v in query_dict(request).items() if k not in ("page", "pageSize")}
     filters: FilterRequestsDTO = validate_dto(FILTER_REQUESTS_SCHEMA, params, FilterRequestsDTO)  # type: ignore[assignment]
-    from app.database.connection import get_database
-    col = get_database()["requests"]
-    query = svc.filter_query(filters)
-    total = await col.count_documents(query)
-    if total > EXPORT_MAX:
-        raise BadRequest(f"La exportación supera {EXPORT_MAX} solicitudes. Aplica algún filtro.")
-    rows = await col.find(query, {"pdfAccessToken": 0}).sort("createdAt", -1).to_list(EXPORT_MAX)
+    content, n = await build_requests_xlsx(svc.filter_query(filters))
     await log_user_event("EXPORT", actor_id=user.user_id, actor_email=user.email or user.username, actor_role=user.role,
-                         actor_ip=client_ip(request), metadata={"what": "requests_admin", "rows": len(rows)})
-    return to_json({"data": rows, "total": total})
+                         actor_ip=client_ip(request), metadata={"what": "requests_admin", "rows": n})
+    return xlsx_response(content)
 
 
 @router.get("/{id_}", dependencies=[Depends(Throttle("RequestsController.findOne"))])

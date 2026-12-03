@@ -494,18 +494,23 @@ def test_cookies_bloqueadas_mensaje_claro(client):
 
 
 def test_exportar_todo_en_una_sola_respuesta(client, admin, aporte_activo, mongo):
-    """El Excel de la bandeja pide todo de una vez (con o sin filtros) y no expone el token del PDF."""
+    """El Excel de la bandeja del ADMIN es el mismo del SUPERADMIN: se genera en el servidor, de una vez, con o sin filtros."""
+    import io as _io
     from datetime import datetime, timedelta, timezone
+
+    import openpyxl as _ox
     now = datetime.now(timezone.utc)
     docs = [{**make_request(course="5to" if i % 2 else "6to"), "requestNumber": f"PM-2026-{i:04d}", "status": "aprobado",
              "campus": "Maria_Auxiliadora", "pdfAccessToken": "x" * 48, "createdAt": now - timedelta(minutes=i), "updatedAt": now, "__v": 0}
             for i in range(450)]
     mongo.requests.insert_many(docs)
     r = admin.get("/requests/export")
-    assert r.status_code == 200 and r.json()["total"] == 450 and len(r.json()["data"]) == 450
-    assert "pdfAccessToken" not in r.text
-    r = admin.get("/requests/export", params={"course": "5to", "page": 3, "pageSize": 5})  # la paginación se ignora
-    assert r.json()["total"] == 225 and all(x["course"] == "5to" for x in r.json()["data"])
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/vnd.openxmlformats")
+    ws = _ox.load_workbook(_io.BytesIO(r.content)).active
+    assert ws.max_row == 451 and ws.cell(1, 1).value == "Número" and ws.cell(1, 12).value == "Materias"
+    assert b"x" * 48 not in r.content
+    r = admin.get("/requests/export", params={"course": "5to", "subject": "Inglés", "page": 3, "pageSize": 5})
+    assert _ox.load_workbook(_io.BytesIO(r.content)).active.max_row == 226
     assert register_student(client).get("/requests/export").status_code == 403
     assert client.get("/requests/export").status_code == 401
     assert mongo.user_events.find_one({"eventType": "EXPORT", "metadata.what": "requests_admin"})
@@ -521,8 +526,8 @@ def test_datos_raros_no_tumban_la_bandeja_ni_el_excel(client, admin, aporte_acti
     mongo.requests.insert_one({**make_request(), "requestNumber": "PM-2025-9999", "status": "aprobado", "campus": "Maria_Auxiliadora",
                                "createdAt": now, "updatedAt": now, "__v": 0, "nota": float("nan"), "monto": Decimal128("1.5"),
                                "bin": Binary(b"abc")})
-    r = admin.get("/requests/export")
-    assert r.status_code == 200, r.text
-    x = r.json()["data"][0]
+    assert admin.get("/requests/export").status_code == 200
+    from app.shared.serialization import to_json
+    x = to_json(mongo.requests.find_one({"requestNumber": "PM-2025-9999"}))
     assert x["nota"] is None and x["monto"] == 1.5 and x["bin"] is None
     assert admin.get("/requests", params={"page": 1, "pageSize": 200}).status_code == 200
