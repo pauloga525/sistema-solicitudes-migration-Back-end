@@ -676,3 +676,23 @@ def test_negar_todas_las_materias_niega_la_solicitud(client, superadmin, aporte_
         assert r.status_code == 200, r.text
     assert r.json()["request"]["status"] == "rechazado"
     assert superadmin.post(f"/superadmin/requests/{rid}/reject-subject", json={"subject": "Inglés", "reason": "Motivo de prueba suficiente"}).status_code == 409
+
+
+
+def test_excel_con_docente_asignado(client, superadmin, admin, google, aporte_activo, mongo):
+    """El Excel (SUPERADMIN y ADMIN) trae el docente de cada materia."""
+    import io as _io
+
+    import openpyxl as _ox
+    importar(superadmin, exclude=["RUIZ CHACON BYRON GEOVANY"])
+    st = register_student(client)
+    st.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": st.link_id,
+                                  "payload": {"subjects": ["Matemática", "Inglés", "Lengua y Literatura"]}})
+    for who in (superadmin.get("/superadmin/requests/export"), admin.get("/requests/export")):
+        assert who.status_code == 200
+        ws = _ox.load_workbook(_io.BytesIO(who.content)).active
+        head = [c.value for c in ws[1]]
+        col = head.index("Docente asignado") + 1
+        val = ws.cell(2, col).value
+        assert "Matemática: Juan Carlos Pérez López" in val and "Inglés: Ana Lucía Mora Díaz" in val
+        assert "Lengua y Literatura: sin docente" in val  # Ruiz quedó fuera del distributivo

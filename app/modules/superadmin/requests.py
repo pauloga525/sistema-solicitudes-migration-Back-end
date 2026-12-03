@@ -168,11 +168,12 @@ async def build_requests_xlsx(q: dict[str, Any]) -> tuple[bytes, int]:
         raise BadRequest(f"La exportación supera {EXPORT_MAX} filas. Ajusta los filtros.")
     rows = await col.find(q, HIDDEN).sort("createdAt", -1).to_list(EXPORT_MAX)
     names = await _staff_names({r.get("assignedTo") for r in rows})
+    teachers = await _teachers_by_subject(rows)
     wb = Workbook()
     ws = wb.active
     ws.title = "Solicitudes"
     head = ["Número", "Tipo", "Estado", "Fecha (Ecuador)", "Estudiante", "Cédula estudiante", "Representante",
-            "Cédula representante", "Curso", "Paralelo", "Campus", "Materias", "Plazo de atención", "Vencida",
+            "Cédula representante", "Curso", "Paralelo", "Campus", "Materias", "Docente asignado", "Plazo de atención", "Vencida",
             "Responsable", "Motivo de negación", "Origen"]
     ws.append(head)
     for c in ws[1]:
@@ -183,15 +184,44 @@ async def build_requests_xlsx(q: dict[str, Any]) -> tuple[bytes, int]:
         ws.append([o["requestNumber"], o["requestType"], STATUS_LABELS.get(o["status"], o["status"]),
                    fmt_local(r["createdAt"]) if r.get("createdAt") else "", o["studentName"], o["studentDni"],
                    o["representativeName"], r.get("representativeDni"), o["course"], o["paralelo"], o["campus"],
-                   ", ".join(o["subjects"]), fmt_local(o["dueAt"]) if o["dueAt"] else "", "Sí" if o["overdue"] else "No",
+                   ", ".join(o["subjects"]), teachers.get(r["_id"], ""),
+                   fmt_local(o["dueAt"]) if o["dueAt"] else "", "Sí" if o["overdue"] else "No",
                    o["assignedName"] or "", r.get("rejectionReason") or "", "Anterior al registro" if o["legacy"] else "Estudiante"])
-    for i, w in enumerate([14, 16, 12, 17, 32, 13, 32, 13, 11, 9, 18, 40, 17, 8, 24, 40, 18], start=1):
+    for i, w in enumerate([14, 16, 12, 17, 32, 13, 32, 13, 11, 9, 18, 40, 45, 17, 8, 24, 40, 18], start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue(), len(rows)
+
+
+async def _teachers_by_subject(rows: list[dict[str, Any]]) -> dict[Any, str]:
+    """Docente de cada materia: el que ya la atendió (programó o registró la evaluación) o, si nadie todavía,
+    el asignado en el distributivo para ese curso, paralelo y materia. Una materia sin docente dice "sin docente"."""
+    from app.modules.teachers.oversight import _current_teachers
+    db = get_database()
+    current = await _current_teachers()
+    ids = [r["_id"] for r in rows if r.get("requestType") == "proceso_mejora"]
+    acted: dict[tuple[Any, str], str] = {}
+    snapshot: dict[tuple[Any, str], list[str]] = {}
+    if ids:
+        async for t in db["teacher_tracking"].find({"requestId": {"$in": ids}},
+                                                   {"requestId": 1, "subject": 1, "track": 1, "updatedByName": 1, "assignedTeachers": 1}):
+            if t.get("track") not in (None, "por_atender", "negada") and t.get("updatedByName"):
+                acted[(t["requestId"], t["subject"])] = t["updatedByName"]
+            snapshot[(t["requestId"], t["subject"])] = [a.get("name") for a in t.get("assignedTeachers") or [] if a.get("name")]
+    out: dict[Any, str] = {}
+    for r in rows:
+        if r.get("requestType") != "proceso_mejora":
+            continue
+        parts = []
+        for subj in (r.get("payload") or {}).get("subjects") or []:
+            who = acted.get((r["_id"], subj)) or ", ".join(current.get((r.get("course"), r.get("paralelo"), subj)) or []) \
+                or ", ".join(snapshot.get((r["_id"], subj)) or []) or "sin docente"
+            parts.append(f"{subj}: {who}")
+        out[r["_id"]] = " · ".join(parts)
+    return out
 
 
 def xlsx_response(content: bytes) -> Response:
