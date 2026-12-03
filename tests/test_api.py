@@ -509,3 +509,20 @@ def test_exportar_todo_en_una_sola_respuesta(client, admin, aporte_activo, mongo
     assert register_student(client).get("/requests/export").status_code == 403
     assert client.get("/requests/export").status_code == 401
     assert mongo.user_events.find_one({"eventType": "EXPORT", "metadata.what": "requests_admin"})
+
+
+def test_datos_raros_no_tumban_la_bandeja_ni_el_excel(client, admin, aporte_activo, mongo):
+    """Una solicitud con tipos poco comunes (datos migrados: Decimal128, NaN, binarios) no provoca un error 500
+    (el navegador lo mostraba como "Error de conexión")."""
+    from datetime import datetime, timezone
+
+    from bson import Binary, Decimal128
+    now = datetime.now(timezone.utc)
+    mongo.requests.insert_one({**make_request(), "requestNumber": "PM-2025-9999", "status": "aprobado", "campus": "Maria_Auxiliadora",
+                               "createdAt": now, "updatedAt": now, "__v": 0, "nota": float("nan"), "monto": Decimal128("1.5"),
+                               "bin": Binary(b"abc")})
+    r = admin.get("/requests/export")
+    assert r.status_code == 200, r.text
+    x = r.json()["data"][0]
+    assert x["nota"] is None and x["monto"] == 1.5 and x["bin"] is None
+    assert admin.get("/requests", params={"page": 1, "pageSize": 200}).status_code == 200
