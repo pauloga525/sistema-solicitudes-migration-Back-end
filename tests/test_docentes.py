@@ -182,13 +182,15 @@ def test_envio_smtp_configurado(client, superadmin, aporte_activo, mongo, monkey
     st = register_student(client)
     st.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": st.link_id,
                                   "payload": {"subjects": ["Matemática"]}})
-    for _ in range(50):
-        if mongo.email_outbox.find_one({"status": "enviado"}):
+    for _ in range(100):  # la cola envía de a uno (primero al representante, luego el aviso al docente)
+        if mongo.email_outbox.find_one({"to": "juanpl@uets.edu.ec", "status": "enviado"}):
             break
         asyncio.run(asyncio.sleep(0.05))
     doc = mongo.email_outbox.find_one({"to": "juanpl@uets.edu.ec"})
-    assert doc["status"] == "enviado" and sent and sent[0]["To"] == "juanpl@uets.edu.ec"
-    assert "Sistema de Solicitudes UETS" in sent[0]["From"]
+    teacher_msgs = [m for m in sent if m["To"] == "juanpl@uets.edu.ec"]
+    assert doc["status"] == "enviado" and teacher_msgs
+    assert "Sistema de Solicitudes UETS" in teacher_msgs[0]["From"]
+    assert sent[0]["To"] != "juanpl@uets.edu.ec"  # el correo al representante sale antes que el aviso al docente
 
 
 def test_rol_docente_manual_y_materias(client, superadmin, google, aporte_activo, mongo):
@@ -371,8 +373,11 @@ def test_correo_de_prueba_y_reintento(client, superadmin, admin, aporte_activo, 
         if mongo.email_outbox.find_one({"status": "fallido"}):
             break
         asyncio.run(asyncio.sleep(0.05))
+    # con la clave mala falla el primero y la cola se pausa: los demás quedan pendientes (no se queman todos)
+    q = superadmin.get("/superadmin/mail/status").json()["queue"]
+    assert q["pausedUntil"] and q["errors"][0]["error"] == "SMTPAuthenticationError" and "clave" in q["errors"][0]["hint"]
     ev = [e for e in admin.get(f"/evaluations/request/{rid}").json()["timeline"] if e["type"] == "correo"][0]
-    assert ev["mailStatus"] == "fallido" and "clave" in ev["mailError"]
+    assert ev["mailStatus"] == "pendiente"
     sent = []
     monkeypatch.setattr(mail, "sender", lambda m: sent.append(m))
     assert superadmin.post("/superadmin/mail/retry-failed").json()["retried"] >= 1

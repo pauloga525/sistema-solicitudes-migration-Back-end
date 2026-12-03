@@ -22,7 +22,7 @@ EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 async def status(_: AuthUser = Depends(require_superadmin)):
     counts = {c["_id"]: c["n"] async for c in get_database()["email_outbox"].aggregate(
         [{"$group": {"_id": "$status", "n": {"$sum": 1}}}])}
-    return {"config": mail.config_summary(), "counts": counts}
+    return {"config": mail.config_summary(), "counts": counts, "queue": await mail.queue_status()}
 
 
 class TestIn(StrictModel):
@@ -46,3 +46,15 @@ async def retry_failed(request: Request, actor: AuthUser = Depends(require_super
     n = await mail.retry_failed()
     await audit(actor, request, "MAIL_RETRY", metadata={"count": n})
     return {"retried": n}
+
+
+class DiscardIn(StrictModel):
+    days: int = Field(default=2, ge=1, le=60)
+
+
+@router.post("/discard-teacher-notices")
+async def discard_teacher_notices(body: DiscardIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    """Marca como descartados (no borra) los avisos a docentes antiguos que no salieron; los docentes ya los ven en su panel."""
+    n = await mail.discard_old_teacher_notices(body.days)
+    await audit(actor, request, "MAIL_DISCARD_TEACHER_NOTICES", metadata={"count": n, "days": body.days})
+    return {"discarded": n}

@@ -69,6 +69,9 @@ class Settings:
     mail_from_name: str = "Sistema de Solicitudes UETS"
     # Dirección pública del sistema, para los enlaces de los correos (https://solicitudes.uets.edu.ec).
     mail_reply_to: str | None = None
+    # Envío ordenado: tope diario (Google Workspace permite ~2000 por día y cuenta) y segundos entre correos.
+    mail_daily_limit: int = 1800
+    mail_send_interval: float = 2.0
     public_url: str | None = None
     # ── Retención ──
     user_audit_retention_days: int = 730
@@ -153,6 +156,8 @@ def _mail_settings() -> dict:
         "mail_from": addr or None,
         "mail_from_name": _env("MAIL_FROM_NAME") or name or "Sistema de Solicitudes UETS",
         "mail_reply_to": reply or None,
+        "mail_daily_limit": int(_env("MAIL_DAILY_LIMIT") or 1800),
+        "mail_send_interval": float(_env("MAIL_SEND_INTERVAL") or 2.0),
     }
 
 

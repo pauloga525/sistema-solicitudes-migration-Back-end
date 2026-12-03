@@ -74,6 +74,8 @@ async def ensure_new_indexes(db: AsyncIOMotorDatabase) -> None:
     await db["student_roster"].create_index([("active", 1), ("status", 1)], name="active_status")
     await db["notifications"].create_index([("userId", 1), ("read", 1), ("createdAt", -1)], name="user_read_created")
     await db["email_outbox"].create_index([("status", 1), ("createdAt", -1)], name="status_created")
+    await db["email_outbox"].create_index([("status", 1), ("priority", 1), ("createdAt", 1)], name="cola_envio")
+    await db["email_outbox"].create_index([("status", 1), ("sentAt", -1)], name="enviados_por_dia")
     # Colaboradores (correo sin ".est") que intentaron ingresar: el SUPERADMIN puede darles acceso.
     await db["access_requests"].create_index([("email", 1)], name="email_unique", unique=True)
     await db["access_requests"].create_index([("status", 1), ("lastSeenAt", -1)], name="status_lastSeen")

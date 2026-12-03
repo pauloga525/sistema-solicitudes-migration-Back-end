@@ -17,6 +17,7 @@ os.environ.update({
     # Las pruebas usan cuentas con contraseña; el ingreso solo con Google se prueba aparte (test_google.py).
     "ALLOW_PASSWORD_LOGIN": "true",
     "STUDENT_CAN_CANCEL": "true",
+    "MAIL_SEND_INTERVAL": "0",
     "STAFF_TEMP_PASSWORD": "true",  # las pruebas antiguas cubren la contraseña temporal; test_acceso prueba Google  # las pruebas existentes cubren la cancelación; test_docentes prueba que se puede apagar
 })
 os.environ.pop("ADMIN_SEED_PASSWORD", None)
@@ -253,3 +254,12 @@ def make_request(**overrides):
             "payload": {"subjects": ["Matemática", "Inglés"]}}
     body.update(overrides)
     return body
+
+
+@pytest.fixture(autouse=True)
+def _cola_de_correo_limpia():
+    """La pausa de la cola de correo vive en memoria del proceso: cada prueba empieza sin pausa."""
+    from app.modules.mail import service as mail
+    mail._pause.update(until=None, reason=None)
+    yield
+    mail._pause.update(until=None, reason=None)

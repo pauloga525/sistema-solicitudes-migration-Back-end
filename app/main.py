@@ -46,7 +46,10 @@ async def lifespan(app: FastAPI):
     await seed_admin(db, settings)
     await migrate_legacy_admins(db)  # copia admins → users sin modificar `admins`
     await seed_superadmin(db, settings)
+    from app.modules.mail import service as mail
+    await mail.recover_stuck()  # retoma la cola de correos pendientes (un reinicio no los pierde)
     yield
+    await mail.stop()
     await disconnect()
 
 
