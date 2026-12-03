@@ -32,7 +32,7 @@ log = logging.getLogger("app.teachers")
 
 TRACKS = ("por_atender", "programada", "evaluado", "no_asistio")
 TRACK_LABELS = {"por_atender": "Por atender", "programada": "Evaluación programada", "evaluado": "Evaluado",
-                "no_asistio": "No se presentó"}
+                "no_asistio": "No se presentó", "negada": "Negada por la institución"}
 DONE = ("evaluado", "no_asistio")
 CLOSED = ("rechazado", "cancelado")
 
@@ -40,8 +40,8 @@ CLOSED = ("rechazado", "cancelado")
 def subject_status(request_status: str | None, track: str | None) -> str:
     """Estado de UNA materia de la solicitud: cada docente ve el de la suya, no el de las otras materias.
     En revisión hasta que su docente programa la evaluación; desde ahí, aprobada."""
-    if request_status in CLOSED:
-        return request_status or "rechazado"
+    if request_status in CLOSED or track == "negada":
+        return "rechazado" if track == "negada" else (request_status or "rechazado")
     return "en_revision" if (track or "por_atender") == "por_atender" else "aprobado"
 COURSE_SHORT = {"1ro_Basica": "1ro de Básica", "2do_Basica": "2do de Básica", "3ro_Basica": "3ro de Básica",
                 "4to_Basica": "4to de Básica", "5to": "5to de Básica", "6to": "6to de Básica", "7mo": "7mo de Básica",
@@ -109,6 +109,7 @@ async def build_items(teacher: dict[str, Any], user_id: ObjectId) -> list[dict[s
             "submittedAt": r.get("createdAt"), "track": t.get("track", "por_atender"),
             "subjectStatus": subject_status(r.get("status"), t.get("track")),
             "scheduledAt": to_local(t.get("scheduledAt")) if t.get("scheduledAt") else None, "note": t.get("note"),
+            "rejectionReason": t.get("rejectionReason") if t.get("track") == "negada" else None,
             "isNew": (r["_id"], s) in unread,
         })
     return out
@@ -184,6 +185,9 @@ async def update_tracking(teacher: dict[str, Any], user: AuthUser, ids: list[str
         if it["requestStatus"] in CLOSED:
             continue
         prev_track = prev.get("track", "por_atender")
+        if prev_track == "negada":
+            raise AppError(409, f"La institución negó {it['subject']} de {it['studentName']}: ya no requiere evaluación.",
+                           code="SUBJECT_REJECTED")
         if prev_track in DONE:
             raise AppError(409, f"La evaluación de {it['studentName']} ya quedó registrada como «{TRACK_LABELS[prev_track]}» "
                                 "y no se puede cambiar.", code="TRACK_FINAL")
@@ -252,9 +256,13 @@ async def approve_on_schedule(request_id: ObjectId, user: AuthUser, subject: str
             return
         subjects = list(dict.fromkeys((req.get("payload") or {}).get("subjects") or []))
         done = {t["subject"] async for t in db()["teacher_tracking"].find(
-            {"requestId": request_id, "subject": {"$in": subjects}, "track": {"$in": ["programada", *DONE]}}, {"subject": 1})}
+            {"requestId": request_id, "subject": {"$in": subjects}, "track": {"$in": ["programada", *DONE, "negada"]}}, {"subject": 1, "track": 1})}
         if not subjects or any(x not in done for x in subjects):
             return
+        rejected = {t["subject"] async for t in db()["teacher_tracking"].find(
+            {"requestId": request_id, "subject": {"$in": subjects}, "track": "negada"}, {"subject": 1})}
+        if len(rejected) == len(subjects):
+            return  # todas negadas: la rechaza quien negó, no se aprueba
         msg = (f"El docente programó la evaluación de {subject}." if len(subjects) == 1
                else f"Se programaron las evaluaciones de todas las materias (la última: {subject}).")
         ev = workflow.status_event("AUTO_APPROVED_ON_SCHEDULE", req["status"], "aprobado", user, None, msg)
@@ -394,6 +402,92 @@ async def notify_scheduled(request_id: ObjectId, subject: str, when: datetime, t
         log.exception("No se pudo avisar la evaluación programada de %s", request_id)
 
 
+async def reject_subject(request_id: ObjectId, subject: str, reason: str, actor: AuthUser, ip: str | None) -> dict[str, Any]:
+    """La institución niega UNA materia de la solicitud (las demás siguen). Queda en el seguimiento como "negada", deja
+    de contar para el cupo (se puede volver a pedir) y se avisa al estudiante (con copia al representante) y al docente,
+    solo con esa materia y su motivo. Si con esto todas quedaron negadas, la solicitud pasa a Rechazado; si las que
+    quedan ya están programadas, a Aprobado."""
+    from app.modules.requests import workflow
+    req = await db()["requests"].find_one({"_id": request_id})
+    if not req:
+        raise AppError(404, "Solicitud no encontrada", code="NOT_FOUND")
+    if req.get("requestType") != "proceso_mejora":
+        raise AppError(400, "Solo se puede negar una materia en las evaluaciones de mejora.", code="NOT_SUPPORTED")
+    if req.get("status") in CLOSED:
+        raise AppError(409, "La solicitud ya está cerrada (negada o cancelada).", code="REQUEST_CLOSED")
+    subjects = list(dict.fromkeys((req.get("payload") or {}).get("subjects") or []))
+    if subject not in subjects:
+        raise AppError(400, "Esa materia no está en la solicitud.", code="SUBJECT_NOT_IN_REQUEST")
+    if any(x.get("subject") == subject for x in req.get("rejectedSubjects") or []):
+        raise AppError(409, "Esa materia ya fue negada.", code="SUBJECT_ALREADY_REJECTED")
+    t = await db()["teacher_tracking"].find_one({"requestId": request_id, "subject": subject}) or {}
+    if t.get("track") in DONE:
+        raise AppError(409, f"{subject} ya quedó registrada como «{TRACK_LABELS[t['track']]}»: no se puede negar.",
+                       code="TRACK_FINAL")
+    now = utcnow()
+    who = actor_name_for(actor)
+    res = await db()["requests"].update_one(
+        {"_id": request_id, "status": req["status"], "rejectedSubjects.subject": {"$ne": subject}},
+        {"$push": {"rejectedSubjects": {"subject": subject, "reason": reason, "at": now, "by": actor.user_id, "byName": who}},
+         "$set": {"updatedAt": now}})
+    if not res.modified_count:
+        raise AppError(409, "La solicitud cambió mientras tanto. Recarga e inténtalo de nuevo.", code="STALE_STATE")
+    prev_track = t.get("track", "por_atender")
+    await db()["teacher_tracking"].update_one(
+        {"requestId": request_id, "subject": subject},
+        {"$set": {"track": "negada", "rejectionReason": reason, "scheduledAt": t.get("scheduledAt"), "updatedAt": now,
+                  "updatedBy": actor.oid, "updatedByName": who, "doneAt": now},
+         "$setOnInsert": {"createdAt": now}}, upsert=True)
+    await db()["teacher_tracking_events"].insert_one({"requestId": request_id, "subject": subject, "byUserId": actor.oid, "byName": who,
+                                                      "from": prev_track, "to": "negada", "scheduledAt": t.get("scheduledAt"),
+                                                      "note": reason, "createdAt": now})
+    from app.modules.audit.service import log_request_event
+    await log_request_event(request_id, "SUBJECT_REJECTED", from_status=req["status"], to_status=req["status"],
+                            actor_id=actor.user_id, actor_name=who, actor_role=actor.role, actor_ip=ip,
+                            comment=f"Materia negada: {subject}. Motivo: {reason}")
+    # Aviso al estudiante (con copia al representante) y a los docentes de esa materia: solo esta materia y su motivo.
+    try:
+        if req.get("studentUserId"):
+            await _notify([req["studentUserId"]], "negada", f"Materia negada: {subject}", f"Motivo: {reason}", request_id, subject, "student")
+        teachers = await _teachers_of(req["course"], req["paralelo"], subject)
+        await _notify([x["userId"] for x in teachers if x.get("userId")], "negada", f"Materia negada por la institución: {subject}",
+                      f"{req.get('studentName')} ({course_label(req['course'])} {req['paralelo']}) · Motivo: {reason}", request_id, subject, "teacher")
+        student = await db()["users"].find_one({"_id": req.get("studentUserId")}, {"email": 1}) if req.get("studentUserId") else None
+        rep_email = await representative_email(req)
+        to = [student["email"]] if student and student.get("email") else ([rep_email] if rep_email else [])
+        cc = [rep_email] if rep_email and to and to[0] != rep_email else []
+        await queue_email(
+            to, f"Evaluación de mejora negada: {subject}", f"La institución negó la evaluación de mejora de {subject}",
+            [f"Estudiante: {req.get('studentName')} ({course_label(req['course'])} {req['paralelo']}).",
+             f"Solicitud: {req.get('requestNumber')}.", f"Materia negada: {subject}.", f"Motivo: {reason}",
+             "Esta decisión aplica solo a esta materia; las demás materias de la solicitud siguen su curso.",
+             "Si tienes dudas, comunícate con la institución."],
+            cc=cc, action=_link("/estudiante"),
+            context={"kind": "negada", "requestId": str(request_id), "subject": subject})
+    except Exception:  # noqa: BLE001 — los avisos nunca impiden registrar la decisión
+        log.exception("No se pudo avisar la materia negada de %s", request_id)
+    # Estado de la solicitud completa
+    fresh = await db()["requests"].find_one({"_id": request_id})
+    rejected = {x.get("subject") for x in fresh.get("rejectedSubjects") or []}
+    if all(s in rejected for s in subjects):
+        try:
+            text = "Se negaron todas las materias de la solicitud."
+            ev = workflow.status_event("ALL_SUBJECTS_REJECTED", fresh["status"], "rechazado", actor, ip, text)
+            await workflow.update_with_event(request_id, {"status": fresh["status"]},
+                                             {"status": "rechazado", "rejectionReason": text, "rejectedAt": now,
+                                              "rejectedBy": actor.username or actor.email}, ev)
+        except AppError:
+            pass
+    else:
+        await approve_on_schedule(request_id, actor, subject)
+    return await db()["requests"].find_one({"_id": request_id}, {"pdfAccessToken": 0})
+
+
+def actor_name_for(actor: AuthUser) -> str:
+    from app.modules.requests.workflow import actor_name
+    return actor_name(actor) or actor.email or "Institución"
+
+
 async def notifications_for(user_id: ObjectId, limit: int = 100) -> list[dict[str, Any]]:
     rows = await db()["notifications"].find({"userId": user_id}).sort("createdAt", -1).to_list(limit)
     return [{"id": str(n["_id"]), "kind": n["kind"], "title": n["title"], "body": n["body"], "createdAt": n["createdAt"],
@@ -421,6 +515,7 @@ async def evaluations_for_requests(request_ids: list[ObjectId]) -> dict[ObjectId
     async for t in db()["teacher_tracking"].find({"requestId": {"$in": request_ids}, "track": {"$ne": "por_atender"}}):
         out.setdefault(t["requestId"], []).append({
             "subject": t["subject"], "track": t.get("track"),
+            **({"rejectionReason": t.get("rejectionReason")} if t.get("track") == "negada" else {}),
             "scheduledAt": to_local(t.get("scheduledAt")) if t.get("scheduledAt") else None,
             "note": t.get("note"), "missedCount": int(t.get("missedCount") or 0),
             "teacher": t.get("updatedByName") or ", ".join(a["name"] for a in t.get("assignedTeachers") or [] if a.get("name")) or None})

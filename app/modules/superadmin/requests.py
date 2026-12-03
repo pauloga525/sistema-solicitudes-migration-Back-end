@@ -274,13 +274,19 @@ async def fix_partial_approvals(body: FixPartialIn, request: Request, actor: Aut
 @router.get("/{id_}")
 async def detail(id_: str, _: AuthUser = Depends(require_superadmin)):
     # Vista de supervisión: NO dispara la auto-aprobación (esa regla es de la bandeja del ADMIN).
-    r = await _get(id_)
+    return await request_detail_payload((await _get(id_))["_id"])
+
+
+async def request_detail_payload(oid: Any) -> dict[str, Any]:
+    r = await _get(str(oid))
     names = await _staff_names({r.get("assignedTo")})
     return to_json({"request": {**r, **row_out(r, names), "rejectionReason": r.get("rejectionReason"),
                                 "rejectedBy": r.get("rejectedBy"), "rejectedAt": r.get("rejectedAt"),
                                 "representativeDni": r.get("representativeDni"), "dueAtLocal": to_local(r.get("dueAt"))},
                     "history": await request_history(r["_id"]),
                     "evaluations": (await _evals([r])).get(str(r["_id"]), []),
+                    "rejectedSubjects": [{"subject": x.get("subject"), "reason": x.get("reason"), "at": x.get("at"),
+                                          "byName": x.get("byName")} for x in r.get("rejectedSubjects") or []],
                     "allowedCorrections": superadmin_targets(r["status"])})
 
 
@@ -302,6 +308,21 @@ async def correct_status(id_: str, body: CorrectIn, request: Request, actor: Aut
     out = await workflow.update_with_event(r["_id"], {"status": r["status"]}, fields, ev)
     out.pop("pdfAccessToken", None)
     return to_json({"request": out, "history": await request_history(r["_id"])})
+
+
+class RejectSubjectIn(StrictModel):
+    subject: str = Field(min_length=2, max_length=120)
+    reason: str = Field(min_length=10, max_length=500)
+
+
+@router.post("/{id_}/reject-subject")
+async def reject_subject(id_: str, body: RejectSubjectIn, request: Request, actor: AuthUser = Depends(require_superadmin)):
+    """Niega una sola materia de la solicitud y avisa al estudiante y a su representante con el motivo."""
+    from app.modules.teachers.service import reject_subject as do_reject
+    r = await _get(id_)
+    await do_reject(r["_id"], body.subject, body.reason.strip(), actor, client_ip(request))
+    await audit(actor, request, "SUBJECT_REJECTED", metadata={"requestId": id_, "materia": body.subject, "motivo": body.reason.strip()})
+    return await request_detail_payload(r["_id"])
 
 
 class DeleteRequestIn(StrictModel):

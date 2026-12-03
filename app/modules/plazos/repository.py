@@ -51,4 +51,4 @@ class RequestReadRepository:
             "requestType": request_type,
             "status": {"$nin": ["rechazado", "cancelado"]},
             "createdAt": {"$gte": start, "$lte": end},
-        }, {"payload": 1}).to_list(length=None)
+        }, {"payload": 1, "rejectedSubjects": 1}).to_list(length=None)

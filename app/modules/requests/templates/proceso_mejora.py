@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.modules.catalog import ALLOWED_SUBJECTS
-from app.modules.curriculum import TEST_SUBJECT, subjects_for
+from app.modules.curriculum import TEST_SUBJECT, specialty_of, subjects_for
 from app.shared.pdf.pdfkit_compat import PdfkitDocument, Run
 
 PW = 595.28
@@ -28,7 +28,7 @@ def build_proceso_mejora_pdf_content(request: dict[str, Any]) -> bytes:
     doc = PdfkitDocument()
     payload = request.get("payload") or {}
     selected = set(payload.get("subjects") or [])
-    course = str(request.get("course", "")).replace("_", " ")
+    course = course_official_name(str(request.get("course", "")), str(request.get("paralelo", "")))
 
     # N° de solicitud (derecha, 9 pt, gris)
     doc.font("Helvetica").size(9).fill_color("#444444")
@@ -134,6 +134,27 @@ def evaluation_note(subjects: list[str]) -> str:
 
 
 _SMALL = {"de", "del", "la", "el", "y", "e"}
+
+
+# Nombre oficial del curso para el comprobante (es un documento oficial: sin abreviaturas).
+COURSE_OFFICIAL = {
+    "1ro_Basica": "Primero de Educación General Básica", "2do_Basica": "Segundo de Educación General Básica",
+    "3ro_Basica": "Tercero de Educación General Básica", "4to_Basica": "Cuarto de Educación General Básica",
+    "5to": "Quinto de Educación General Básica", "6to": "Sexto de Educación General Básica",
+    "7mo": "Séptimo de Educación General Básica", "8vo": "Octavo de Educación General Básica",
+    "9no": "Noveno de Educación General Básica", "10mo": "Décimo de Educación General Básica",
+    "1ro_Bach": "Primero de Bachillerato", "2do_Bach": "Segundo de Bachillerato", "3ro_Bach": "Tercero de Bachillerato",
+}
+
+
+def course_official_name(course: str, paralelo: str = "") -> str:
+    """'3ro_Bach' + 'E1' → 'Tercero de Bachillerato, especialidad Desarrollo de Software'; '5to' → 'Quinto de Educación
+    General Básica'. Un código desconocido se muestra como antes (sin guiones bajos)."""
+    name = COURSE_OFFICIAL.get(course)
+    if not name:
+        return course.replace("_", " ")
+    spec = specialty_of(course, paralelo) if course.endswith("_Bach") and paralelo else None
+    return f"{name}, especialidad {spec}," if spec else name
 
 
 def trimestre_label(name: Any) -> str:

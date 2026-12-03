@@ -325,7 +325,9 @@ def test_pdf_contenido(client, student, aporte_activo):
     from pypdf import PdfReader
     r = student.post("/requests/preview", json=make_request(course="9no"))
     text = PdfReader(io.BytesIO(r.content)).pages[0].extract_text()
-    for fragment in ["N° BORRADOR", "Juan Carlos Perez Lopez", "Maria Jose Perez Lopez", "9no", "JUAN CARLOS PEREZ LOPEZ",
+    text = " ".join(text.split())
+    assert "Noveno de Educación General Básica" in text and "9no" not in text  # nombre oficial completo del curso
+    for fragment in ["N° BORRADOR", "Juan Carlos Perez Lopez", "Maria Jose Perez Lopez", "JUAN CARLOS PEREZ LOPEZ",
                      "CI: 0102030400", "Matemática", "Inglés"]:
         assert fragment in text, fragment
     # con la malla por curso se listan solo las materias elegidas
@@ -531,3 +533,13 @@ def test_datos_raros_no_tumban_la_bandeja_ni_el_excel(client, admin, aporte_acti
     x = to_json(mongo.requests.find_one({"requestNumber": "PM-2025-9999"}))
     assert x["nota"] is None and x["monto"] == 1.5 and x["bin"] is None
     assert admin.get("/requests", params={"page": 1, "pageSize": 200}).status_code == 200
+
+
+
+def test_pdf_nombre_oficial_del_curso():
+    from app.modules.requests.templates.proceso_mejora import course_official_name
+    assert course_official_name("3ro_Bach", "E1") == "Tercero de Bachillerato, especialidad Desarrollo de Software,"
+    assert course_official_name("1ro_Bach", "F1") == "Primero de Bachillerato, especialidad Ciencias,"
+    assert course_official_name("1ro_Basica", "A") == "Primero de Educación General Básica"
+    assert course_official_name("10mo", "C") == "Décimo de Educación General Básica"
+    assert course_official_name("raro_x") == "raro x"

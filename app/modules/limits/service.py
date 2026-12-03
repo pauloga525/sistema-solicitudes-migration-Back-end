@@ -128,8 +128,9 @@ async def subjects_used_in_trimester(student_dni: str, request_type: str, period
     used: set[str] = set()
     async for r in get_database()["requests"].find(
             {"studentDni": student_dni, "requestType": request_type, "status": {"$in": ["aprobado", "cancelado"]},
-             "createdAt": {"$gte": start, "$lte": end}}, {"payload.subjects": 1}):
-        used.update((r.get("payload") or {}).get("subjects", []))
+             "createdAt": {"$gte": start, "$lte": end}}, {"payload.subjects": 1, "rejectedSubjects": 1}):
+        rejected = {x.get("subject") for x in r.get("rejectedSubjects") or []}  # negadas: se pueden volver a pedir
+        used.update(s for s in (r.get("payload") or {}).get("subjects", []) if s not in rejected)
     return used
 
 

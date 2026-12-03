@@ -622,3 +622,57 @@ def test_corregir_aprobadas_antes_de_tiempo(client, superadmin, admin, google, a
     ana.post("/teacher/items/track", json={"ids": [ana.get("/teacher/items").json()[0]["id"]], "track": "programada",
                                            "scheduledAt": "2026-12-03T10:00"})
     assert mongo.requests.find_one({"_id": ObjectId(rid)})["status"] == "aprobado"
+
+
+def test_negar_una_sola_materia(client, superadmin, admin, google, aporte_activo, mongo):
+    """El SUPERADMIN niega solo una materia: aviso y correo con esa materia y su motivo; las demás siguen."""
+    importar(superadmin, exclude=["RUIZ CHACON BYRON GEOVANY"])
+    st = register_student(client)
+    rid = st.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": st.link_id,
+                                        "payload": {"subjects": ["Matemática", "Inglés"]}}).json()["_id"]
+    body = {"subject": "Inglés", "reason": "No cumple el requisito de asistencia en esa materia"}
+    assert admin.post(f"/superadmin/requests/{rid}/reject-subject", json=body).status_code == 403
+    assert superadmin.post(f"/superadmin/requests/{rid}/reject-subject", json={**body, "reason": "corto"}).status_code == 400
+    assert superadmin.post(f"/superadmin/requests/{rid}/reject-subject", json={**body, "subject": "Química"}).status_code == 400
+    r = superadmin.post(f"/superadmin/requests/{rid}/reject-subject", json=body)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["request"]["status"] == "en_revision" and d["rejectedSubjects"][0]["subject"] == "Inglés"
+    assert {e["subject"]: e["track"] for e in d["evaluations"]}["Inglés"] == "negada"
+    assert superadmin.post(f"/superadmin/requests/{rid}/reject-subject", json=body).status_code == 409  # ya negada
+    # correo al estudiante con copia al representante, solo con esa materia y su motivo
+    mail = mongo.email_outbox.find_one({"context.kind": "negada"})
+    assert mail["to"] == [st.user["email"]] and mail["cc"] == [f"rep{VALID_REP_DNI}@uets.edu.ec"]
+    assert "Inglés" in mail["subject"] and "No cumple el requisito" in mail["text"] and "Matemática" not in mail["text"]
+    assert mongo.notifications.find_one({"kind": "negada", "audience": "student"})
+    assert mongo.notifications.find_one({"kind": "negada", "audience": "teacher"})  # Ana (Inglés) se entera
+    # el docente de Inglés ya no puede programarla; ve su estado como rechazado
+    ana = docente(client, "anamd@uets.edu.ec", "g-ana")
+    it = ana.get("/teacher/items").json()[0]
+    assert it["track"] == "negada" and it["subjectStatus"] == "rechazado"
+    assert ana.post("/teacher/items/track", json={"ids": [it["id"]], "track": "programada", "scheduledAt": "2026-12-09T09:00"}).status_code == 409
+    # al programar la que queda, la solicitud pasa a aprobada
+    juan = docente(client, "juanpl@uets.edu.ec", "g-juan")
+    jid = juan.get("/teacher/items").json()[0]["id"]
+    assert juan.post("/teacher/items/track", json={"ids": [jid], "track": "programada", "scheduledAt": "2026-12-08T09:00"}).status_code == 200
+    assert mongo.requests.find_one({"_id": ObjectId(rid)})["status"] == "aprobado"
+    # la materia negada no cuenta para el cupo y se puede volver a pedir
+    q = st.get("/me/requests/quota").json()
+    assert q["consumido"] == 1
+    assert st.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": st.link_id,
+                                         "payload": {"subjects": ["Inglés"]}}).status_code == 201
+    # el estudiante ve el motivo de la materia negada
+    ev = next(e for x in st.get("/me/requests").json()["data"] for e in x.get("evaluations", []) if e["track"] == "negada")
+    assert ev["subject"] == "Inglés" and "No cumple" in ev["rejectionReason"]
+
+
+def test_negar_todas_las_materias_niega_la_solicitud(client, superadmin, aporte_activo, mongo):
+    importar(superadmin, exclude=["RUIZ CHACON BYRON GEOVANY"])
+    st = register_student(client)
+    rid = st.post("/me/requests", json={"requestType": "proceso_mejora", "representativeLinkId": st.link_id,
+                                        "payload": {"subjects": ["Matemática", "Inglés"]}}).json()["_id"]
+    for s in ("Matemática", "Inglés"):
+        r = superadmin.post(f"/superadmin/requests/{rid}/reject-subject", json={"subject": s, "reason": "Motivo de prueba suficiente"})
+        assert r.status_code == 200, r.text
+    assert r.json()["request"]["status"] == "rechazado"
+    assert superadmin.post(f"/superadmin/requests/{rid}/reject-subject", json={"subject": "Inglés", "reason": "Motivo de prueba suficiente"}).status_code == 409

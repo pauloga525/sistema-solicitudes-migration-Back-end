@@ -22,9 +22,11 @@ ACTIVE_STATUSES = [RequestStatus.PENDIENTE.value, RequestStatus.EN_REVISION.valu
 
 
 def _subjects(doc: dict[str, Any]) -> list[str]:
+    """Materias vigentes de la solicitud (sin las que la institución negó: esas se pueden volver a pedir)."""
     payload = doc.get("payload")
     subjects = payload.get("subjects") if isinstance(payload, dict) else None
-    return list(subjects) if isinstance(subjects, list) else []
+    rejected = {x.get("subject") for x in doc.get("rejectedSubjects") or []}
+    return [s for s in subjects if s not in rejected] if isinstance(subjects, list) else []
 
 
 class RequestsService:

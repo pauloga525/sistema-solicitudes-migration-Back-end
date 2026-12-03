@@ -76,7 +76,8 @@ class PlazosService:
         for r in docs:
             payload = r.get("payload")
             subjects = payload.get("subjects") if isinstance(payload, dict) else None
-            consumido += len(subjects) if isinstance(subjects, list) else 0
+            rejected = {x.get("subject") for x in r.get("rejectedSubjects") or []}  # negadas: no cuentan
+            consumido += len([s for s in subjects if s not in rejected]) if isinstance(subjects, list) else 0
         return {"aporteActual": aporte_actual, "limite": limite, "consumido": consumido,
                 "disponible": max(0, limite - consumido)}
 
